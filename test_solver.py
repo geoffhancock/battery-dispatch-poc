@@ -26,6 +26,8 @@ from dispatch_core import (
     solve_chunked,
     solve_dispatch,
     solve_for_target,
+    split_emissions,
+    split_emissions_by_interval,
     target_value,
 )
 import pandas as pd
@@ -179,6 +181,48 @@ def test_evaluate_actual():
     assert abs(m.net_emissions_tonnes - exp_emis) < 1e-9
     assert abs(m.mwh_discharged - 10.0) < 1e-9   # 5 + 5
     assert m.simultaneous_intervals == 0
+
+
+def test_split_emissions_hand_worked():
+    """10 MWh in at 0.4 t/MWh, 8 MWh out at 0.6: 0.8 t of losses, 1.6 t avoided."""
+    loss, timing = split_emissions([10.0, 0.0], [0.0, 8.0], [0.4, 0.6], dt=1.0)
+    assert abs(loss - 0.8) < 1e-12
+    assert abs(timing - (-1.6)) < 1e-12
+
+
+def test_split_emissions_flat_carbon_is_all_loss():
+    loss, timing = split_emissions([10.0, 0.0], [0.0, 8.0], [0.5, 0.5], dt=1.0)
+    assert abs(loss - 1.0) < 1e-12 and abs(timing) < 1e-12
+
+
+def test_split_emissions_without_charging():
+    assert split_emissions([0.0], [0.0], [0.5], dt=1.0) == (0.0, 0.0)
+    assert all(np.isnan(v) for v in split_emissions([0.0], [5.0], [0.5], dt=1.0))
+
+
+def test_split_by_interval_matches_each_group_on_its_own():
+    """Grouped rows must sum to the split computed on that group's data alone."""
+    rng = np.random.default_rng(1)
+    net = rng.uniform(-10, 10, 200)
+    chg, dis = np.maximum(-net, 0), np.maximum(net, 0)
+    carbon = rng.uniform(0, 1, 200)
+    groups = np.repeat(["2025-02", "2025-01"], 100)      # labels deliberately unsorted
+    loss, timing = split_emissions_by_interval(chg, dis, carbon, 0.5, groups)
+    assert np.allclose(loss + timing, carbon * (chg - dis) * 0.5)
+    for g in ("2025-01", "2025-02"):
+        k = groups == g
+        assert np.allclose((loss[k].sum(), timing[k].sum()),
+                           split_emissions(chg[k], dis[k], carbon[k], 0.5))
+
+
+def test_split_emissions_sums_to_net_and_losses_match_rte():
+    comp = run_comparison(WEEK_PRICE, WEEK_CARBON, dt=1.0, carbon_price_per_tonne=50.0, **PARAMS)
+    for m in (comp.baseline_metrics, comp.carbon_aware_metrics, comp.carbon_max_metrics):
+        total = m.loss_emissions_tonnes + m.timing_emissions_tonnes
+        assert abs(total - m.net_emissions_tonnes) < 1e-6
+        # Terminal SOC is locked, so all of charged - discharged is round-trip loss.
+        assert abs((m.mwh_charged - m.mwh_discharged) - 0.15 * m.mwh_charged) < 1e-4
+        assert m.loss_emissions_tonnes > 0
 
 
 def test_signal_alignment():
@@ -465,6 +509,22 @@ def test_real_week_average_below_marginal():
             assert comp.abatement_cost_per_tonne < lam, (
                 f"{name}: average {comp.abatement_cost_per_tonne:.1f} should be "
                 f"below marginal {lam}")
+
+
+def test_cycle_cost_counts_toward_abatement_cost():
+    """A maximizes net revenue, so foregone >= 0 and average <= marginal must hold
+    once cycle cost is netted out. On gross revenue ERCOT breaks the second."""
+    lam, cc = 50.0, 10.0
+    for name in ("CAISO_PALMSPRINGS", "ERCOT_EASTTX", "NYISO_WEST", "SRP"):
+        df = pd.read_csv(Path(__file__).parent / "test_data" / f"{name}_week.csv")
+        kw = {**REAL_PARAMS, "cycle_cost": cc}
+        comp = run_comparison(df["lmp_rtm"], df["moer"], DT_5MIN,
+                              carbon_price_per_tonne=lam, mip_gap=1e-4, time_limit=20, **kw)
+        a, b = comp.baseline_metrics, comp.carbon_aware_metrics
+        assert abs(a.net_revenue - (a.revenue - cc * a.mwh_discharged)) < 1e-6
+        assert abs(comp.revenue_foregone - (a.net_revenue - b.net_revenue)) < 1e-6
+        assert comp.revenue_foregone >= 0, name
+        assert comp.abatement_cost_per_tonne <= lam, name
 
 
 def test_real_week_timestamps_parse_as_uniform_five_minute():
