@@ -30,6 +30,7 @@ from dispatch_core import (
     solve_chunked,
     solve_dispatch,
     solve_for_target,
+    split_emissions_by_interval,
 )
 
 # WattTime brand palette (see BRAND.md).
@@ -40,11 +41,22 @@ CARBON_COLOR = "#83c341"     # green = Model B (price + CO2)
 MOER_COLOR = "#e08b66"       # gas orange for the MOER line (deliberate non-fuel choice)
 ACTUAL_COLOR = "#2b6cb0"     # blue = Actual (metered) dispatch (readable blue; not in brand palette)
 PRICE_COLOR = "#000000"
+LOSS_COLOR = "#e08b66"       # CO2 induced by round-trip losses
+TIMING_COLOR = "#83c341"     # CO2 avoided by charge/discharge timing
+NET_COLOR = "#000000"
+# The monthly CO2 breakdown needs periods long relative to storage duration, or energy
+# held across a month boundary is misread as a loss. Below this span, skip it.
+MIN_MONTHLY_DAYS = 45
 MAX_INTERVALS = 200_000
-# Solver bounds: the negative-price guard adds one binary per negative interval, so a
-# full year of 5-min data can blow up to a hang. A 1% gap + time limit returns a
-# near-optimal dispatch fast (proving exact optimality is what explodes).
-MIP_GAP = 0.01
+# Solver bounds: the negative-price guard adds one binary per negative interval, so
+# proving exact optimality on long 5-min data is what explodes. The tolerance matters
+# because abatement cost is a small difference between two solves: at 1% the solver
+# error can exceed that difference and even flip its sign. Measured: 0.1% takes no
+# longer than 1%, while 0.01% is ~10x slower on month-long chunks with many negative
+# prices but adds only a second or two on a week.
+MIP_GAP = 0.001
+MIP_GAP_SHORT = 0.0001
+SHORT_HORIZON_INTERVALS = 2_500       # a week of 5-minute data is 2,016
 SOLVE_TIME_LIMIT = 30  # seconds per solve (chunks measure well under 1s)
 
 # Long horizons are solved in overlapping chunks. Solver memory scales with interval
@@ -67,7 +79,7 @@ A_SIG, B_SIG, C_SIG = "A: LMP", "B: LMP+CO2", "C: CO2 MOER"
 # lambda; the latter two are solved for. See dispatch_core.TARGET_KINDS.
 MODE_MARGINAL = "Marginal abatement cost ($/tonne)"
 MODE_AVERAGE = "Average abatement cost ($/tonne)"
-MODE_PCT = "Revenue foregone (%)"
+MODE_PCT = "Net revenue foregone (%)"
 
 st.set_page_config(page_title="Battery Dispatch Solver", page_icon="🔋", layout="wide")
 
@@ -122,6 +134,15 @@ def guess_col(cols, *keywords):
     return 0
 
 
+def guess_timestamp_col(cols):
+    """Index of the likely timestamp column, or None: exactly "timestamp", else the
+    first one starting with "period_start" (e.g. period_start_utc). Case-insensitive."""
+    lower = [str(c).strip().lower() for c in cols]
+    if "timestamp" in lower:
+        return lower.index("timestamp")
+    return next((i for i, c in enumerate(lower) if c.startswith("period_start")), None)
+
+
 
 
 st.title("🔋 Battery Dispatch Solver")
@@ -170,11 +191,14 @@ if len(df) > MAX_INTERVALS:
     st.error(f"{len(df):,} intervals exceeds the {MAX_INTERVALS:,} cap for this hosted MVP.")
     st.stop()
 
+solver_gap = MIP_GAP_SHORT if len(df) <= SHORT_HORIZON_INTERVALS else MIP_GAP
+
 cols = list(df.columns)
+ts_guess = guess_timestamp_col(cols)
 c1, c2, c3 = st.columns(3)
 with c1:
     ts_choice = st.selectbox("Timestamp column", ["(none / set interval manually)"] + cols,
-                             index=(cols.index("timestamp") + 1) if "timestamp" in cols else 0)
+                             index=0 if ts_guess is None else ts_guess + 1)
 with c2:
     price_col = st.selectbox(
         "Price column ($/MWh)", cols, index=guess_col(cols, "lmp", "price"),
@@ -257,12 +281,12 @@ if actual_col != "(none)":
 st.sidebar.header("Battery")
 asymmetric = st.sidebar.checkbox("Different charge vs discharge power", value=False)
 if asymmetric:
-    power_mw = st.sidebar.number_input("Max charge power (MW)", value=10.0, min_value=0.01)
-    power_discharge_mw = st.sidebar.number_input("Max discharge power (MW)", value=10.0, min_value=0.01)
+    power_mw = st.sidebar.number_input("Max charge power (MW)", value=100.0, min_value=0.01)
+    power_discharge_mw = st.sidebar.number_input("Max discharge power (MW)", value=100.0, min_value=0.01)
 else:
-    power_mw = st.sidebar.number_input("Power (MW)", value=10.0, min_value=0.01)
+    power_mw = st.sidebar.number_input("Power (MW)", value=100.0, min_value=0.01)
     power_discharge_mw = None
-energy_mwh = st.sidebar.number_input("Usable energy (MWh)", value=40.0, min_value=0.01)
+energy_mwh = st.sidebar.number_input("Usable energy (MWh)", value=400.0, min_value=0.01)
 rte_pct = st.sidebar.slider("Round-trip efficiency (%)", 50, 100, 85)
 soc_init_pct = st.sidebar.slider(
     "Initial SOC (% of energy)", 0, 100, 50,
@@ -277,7 +301,7 @@ terminal_soc = st.sidebar.checkbox(
          "overstates revenue by about 0.12% -- the starting charge gets sold and "
          "never bought. Starting empty there is nothing to inflate and it makes "
          "no difference.")
-cycle_cost = st.sidebar.number_input("Cycle cost ($/MWh discharged)", value=0.0, min_value=0.0, step=1.0,
+cycle_cost = st.sidebar.number_input("Cycle cost ($/MWh discharged)", value=1.0, min_value=0.0, step=1.0,
                                      help="Throughput/degradation penalty. 0 = off (may over-cycle).")
 
 st.sidebar.header("Carbon")
@@ -298,13 +322,13 @@ if target_mode == MODE_MARGINAL:
 elif target_mode == MODE_AVERAGE:
     target_value_in = st.sidebar.number_input(
         "Average abatement cost ($/tonne CO2)", value=25.0, min_value=0.0, step=5.0,
-        help="Total revenue foregone divided by total tonnes abated -- the headline "
+        help="Total net revenue foregone divided by total tonnes abated -- the headline "
              "number. Solved for by searching over marginal cost.")
     carbon_price, target_kind = None, "average_cost"
 else:
     target_value_in = st.sidebar.number_input(
-        "Revenue foregone (% of max)", value=5.0, min_value=0.0, max_value=100.0, step=1.0,
-        help="How much of the price-only revenue you will give up. Bounded and monotone, "
+        "Net revenue foregone (% of max)", value=5.0, min_value=0.0, max_value=100.0, step=1.0,
+        help="How much of the price-only revenue, after cycle cost, you will give up. Bounded and monotone, "
              "so this is the most reliable of the three targets to hit.")
     carbon_price, target_kind = None, "pct_revenue_foregone"
 
@@ -347,7 +371,7 @@ sweep_kw = dict(
     power_mw=power_mw, power_discharge_mw=power_discharge_mw,
     energy_mwh=energy_mwh, rte=rte_pct / 100.0, carbon_units=carbon_units,
     soc_init=soc_init, soc_min=soc_min, cycle_cost=cycle_cost,
-    terminal_soc=terminal_soc, mip_gap=MIP_GAP, time_limit=SOLVE_TIME_LIMIT,
+    terminal_soc=terminal_soc, mip_gap=solver_gap, time_limit=SOLVE_TIME_LIMIT,
     solve_fn=cached_solve,
 )
 if target_kind is not None:
@@ -395,7 +419,7 @@ comp = run_comparison(
     energy_mwh=energy_mwh, rte=rte_pct / 100.0,
     carbon_price_per_tonne=carbon_price, carbon_units=carbon_units,
     soc_init=soc_init, soc_min=soc_min, cycle_cost=cycle_cost, terminal_soc=terminal_soc,
-    mip_gap=MIP_GAP, time_limit=SOLVE_TIME_LIMIT, solve_fn=cached_solve,
+    mip_gap=solver_gap, time_limit=SOLVE_TIME_LIMIT, solve_fn=cached_solve,
     _progress=lambda f, m: _run_prog.progress(min(f, 1.0), text=m),
 )
 _run_prog.empty()
@@ -419,7 +443,11 @@ st.caption(
 # Comparison table (scenarios as columns, metrics as rows)
 # --------------------------------------------------------------------------- #
 bm, cm, cmx = comp.baseline_metrics, comp.carbon_aware_metrics, comp.carbon_max_metrics
-REVCAP_ROW = "% of max revenue capture"   # denominator = Model A (revenue-optimal)
+LOSS_ROW = "Induced by round-trip losses (tonnes CO2)"
+TIMING_ROW = "Charge/discharge timing, negative = avoided (tonnes CO2)"
+LOST_MWH_ROW = "Round-trip losses (MWh)"
+NETREV_ROW = "Net revenue after cycle cost (&#36;)"
+REVCAP_ROW = "% of max net revenue capture"   # denominator = Model A (revenue-optimal)
 CO2CAP_ROW = "% of max CO2 capture"       # denominator = Model C (carbon-optimal)
 # (metric label, attribute, format) -- format gives 0 dp except cycles at 1 dp.
 # &#36; = literal "$" (avoids Streamlit rendering $...$ as LaTeX inside the table HTML).
@@ -432,11 +460,12 @@ metric_specs = [
 ]
 scenarios = [(A_BRIEF, bm), (B_BRIEF, cm), (CMAX_BRIEF, cmx)]
 if actual_net is not None:
-    am = evaluate_actual(actual_net, price, carbon, dt_hours, energy_mwh, carbon_units)
+    am = evaluate_actual(actual_net, price, carbon, dt_hours, energy_mwh, carbon_units,
+                         cycle_cost=cycle_cost)
     scenarios.append((ACT_BRIEF, am))
 
 max_av = comp.max_avoided_tonnes            # Model C avoids the most CO2
-max_rev = comp.baseline_metrics.revenue     # Model A earns the most revenue
+max_rev = comp.baseline_metrics.net_revenue  # Model A earns the most, net of cycle cost
 
 
 def _co2_cap(m):
@@ -444,23 +473,35 @@ def _co2_cap(m):
 
 
 def _rev_cap(m):
-    return "n/a" if abs(max_rev) < 1e-9 else f"{100 * m.revenue / max_rev:,.0f}%"
+    return "n/a" if abs(max_rev) < 1e-9 else f"{100 * m.net_revenue / max_rev:,.0f}%"
 
 
 names = [name for (name, _, _) in metric_specs]
 # Pair each headline metric with its capture %: revenue -> % of max revenue,
 # emissions -> % of max CO2.
-row_index = [names[0], REVCAP_ROW, names[1], CO2CAP_ROW] + names[2:]
+row_index = [names[0], NETREV_ROW, REVCAP_ROW, names[1], LOSS_ROW, TIMING_ROW, CO2CAP_ROW,
+             *names[2:4], LOST_MWH_ROW, *names[4:]]
+
+
+def _tonnes(v):
+    return "n/a" if np.isnan(v) else f"{v:,.0f}"
+
+
 data = {}
 for label, m in scenarios:
     col = {name: fmt.format(getattr(m, attr)) for (name, attr, fmt) in metric_specs}
+    col[NETREV_ROW] = f"&#36;{m.net_revenue:,.0f}"
     col[REVCAP_ROW] = _rev_cap(m)
     col[CO2CAP_ROW] = _co2_cap(m)
+    col[LOSS_ROW] = _tonnes(m.loss_emissions_tonnes)
+    col[TIMING_ROW] = _tonnes(m.timing_emissions_tonnes)
+    col[LOST_MWH_ROW] = _tonnes(m.mwh_charged - m.mwh_discharged)
     data[label] = col
 table = pd.DataFrame(data).reindex(row_index)
 table.columns.name = "Dispatch Scenario"
 green_cols = [B_BRIEF]                          # highlight the intervention (Model B)
-unbold = names[2:]                              # cycles, MWh, simultaneous -> normal-weight labels
+# itemization, cycles, MWh, simultaneous -> normal-weight labels
+unbold = [LOSS_ROW, TIMING_ROW, LOST_MWH_ROW] + names[2:]
 styler = (
     table.style
     .set_properties(subset=green_cols, **{"background-color": "#d1e49f"})
@@ -481,7 +522,7 @@ if abs(max_av) < 1e-9:
 # B-vs-A highlights box (custom HTML so the light-green wash renders reliably; &#36; = literal
 # "$" to avoid LaTeX; title= gives hover tooltips like st.metric's help).
 ac = comp.abatement_cost_per_tonne
-base_rev = comp.baseline_metrics.revenue
+base_rev = comp.baseline_metrics.net_revenue
 rev_pct = (100 * comp.revenue_foregone / base_rev) if abs(base_rev) > 1e-9 else float("nan")
 ac_str = "N/A" if np.isnan(ac) else f"&#36;{ac:,.0f} / tonne"
 co2_str = f"{comp.tonnes_abated:,.1f} tonnes"
@@ -505,10 +546,10 @@ st.markdown(
     + _stat("Marginal abatement cost", marg_str,
             "What the optimizer pays for the last and most expensive tonne abated.")
     + _stat("Average abatement cost", ac_str,
-            "Total revenue foregone divided by total tonnes abated, across all abatement.")
+            "Total net revenue foregone divided by total tonnes abated, across all abatement.")
     + _stat("CO2 abated", co2_str, "Model A net emissions minus Model B net emissions.")
-    + _stat("Revenue foregone (%)", rev_str,
-            "Model A revenue minus Model B revenue; percent is of the max (Model A) revenue.")
+    + _stat("Net revenue foregone (%)", rev_str,
+            "Model A minus Model B revenue, both after cycle cost; percent is of Model A.")
     + "</div></div>",
     unsafe_allow_html=True,
 )
@@ -519,6 +560,111 @@ st.caption(
     "carbon-aware operation cost; quote the marginal when comparing against a carbon "
     "price, an internal price on carbon, or the cost of buying abatement elsewhere."
 )
+
+# --------------------------------------------------------------------------- #
+# CO2 itemization: round-trip losses vs charge/discharge timing
+# --------------------------------------------------------------------------- #
+def co2_split_figure(labels, loss, timing, title):
+    """Losses and timing as bars either side of zero, with the net as a dot."""
+    loss, timing = np.asarray(loss, dtype=float), np.asarray(timing, dtype=float)
+    net = loss + timing
+    # Badly timed dispatch makes this term positive, when "avoided" would be false.
+    timing_name = ("Charge/discharge timing (below zero = avoided)" if np.any(timing > 0)
+                   else "Avoided by charge/discharge timing")
+    f = go.Figure()
+    for name, vals, color in [("Induced by round-trip losses", loss, LOSS_COLOR),
+                              (timing_name, timing, TIMING_COLOR)]:
+        f.add_trace(go.Bar(x=labels, y=vals, name=name, marker_color=color, width=0.56,
+                           text=[_tonnes(v) for v in vals], textposition="outside",
+                           cliponaxis=False, textangle=0,
+                           textfont=dict(color="#000000"),
+                           hovertemplate="%{y:,.1f} t"))
+    f.add_trace(go.Scatter(x=labels, y=net, name="Net", mode="markers",
+                           marker=dict(size=13, color=NET_COLOR, line=dict(color=BG, width=2)),
+                           hovertemplate="%{y:,.1f} t"))
+    f.update_layout(barmode="relative", height=420, plot_bgcolor=BG, paper_bgcolor=BG,
+                    title=title, hovermode="x unified",
+                    legend=dict(orientation="h", yanchor="bottom", y=1.0, x=0),
+                    margin=dict(t=90, b=40))
+    f.update_xaxes(type="category")
+    # Headroom so the value labels outside the bars clear the legend and the x labels.
+    hi = float(np.nanmax(np.maximum(loss, 0) + np.maximum(timing, 0), initial=0.0))
+    lo = float(np.nanmin(np.minimum(loss, 0) + np.minimum(timing, 0), initial=0.0))
+    pad = 0.12 * ((hi - lo) or 1.0)
+    f.update_yaxes(title=dict(text="CO2 impact<br><sup>tonnes (below zero = avoided)</sup>",
+                              standoff=16),
+                   automargin=True, range=[lo - pad, hi + pad],
+                   tickformat=",", gridcolor="#dcdcdc",
+                   zeroline=True, zerolinecolor="#7a7a7a", zerolinewidth=2)
+    return f
+
+
+st.markdown("**Where the CO2 impact comes from**")
+st.plotly_chart(
+    co2_split_figure(
+        [f"{label}<br>net {_tonnes(m.net_emissions_tonnes)} t" for label, m in scenarios],
+        [m.loss_emissions_tonnes for _, m in scenarios],
+        [m.timing_emissions_tonnes for _, m in scenarios],
+        "CO2 induced by losses vs avoided by timing"),
+    width="stretch")
+st.caption(
+    "**Losses** = charge-weighted MOER x (MWh charged - MWh discharged). "
+    "**Timing** = (charge-weighted MOER - discharge-weighted MOER) x MWh discharged. "
+    "The two sum to the net. A battery avoids CO2 overall only when timing outweighs losses."
+)
+
+# A missing losses bar has two very different causes; say which one applies.
+for label, m in scenarios:
+    if m.mwh_charged < 1e-3:
+        st.info(f"**{label}** has no bars because the battery never charged. The carbon value "
+                "of shifting energy, at the chosen abatement cost, does not cover the cycle "
+                "cost and round-trip losses." if label != ACT_BRIEF else
+                f"**{label}** has no bars because the series contains no charging.")
+    elif round(m.loss_emissions_tonnes) == 0 and m.mwh_charged - m.mwh_discharged >= 1:
+        charge_moer = (m.loss_emissions_tonnes / (m.mwh_charged - m.mwh_discharged)
+                       * MASS_PER_TONNE[carbon_units])
+        st.info(f"**{label}** shows no CO2 from losses because it charged when MOER was at or "
+                f"near zero (average {charge_moer:,.0f} {carbon_units}). It still lost "
+                f"{m.mwh_charged - m.mwh_discharged:,.0f} MWh round trip, but that energy "
+                "carried almost no CO2.")
+
+# Per-interval split for every dispatch, by calendar month when the data is long enough.
+# The monthly chart and the CSV columns both come from here, so they always agree.
+split_by_month = (ts_choice != "(none / set interval manually)"
+                  and len(ts) * dt_hours / 24 >= MIN_MONTHLY_DAYS)
+month = ts.dt.strftime("%Y-%m").to_numpy() if split_by_month else None
+split_inputs = {
+    "baseline": (A_BRIEF, comp.baseline.charge_mw, comp.baseline.discharge_mw),
+    "carbon_aware": (B_BRIEF, comp.carbon_aware.charge_mw, comp.carbon_aware.discharge_mw),
+    "carbon_max": (CMAX_BRIEF, comp.carbon_max.charge_mw, comp.carbon_max.discharge_mw),
+}
+if actual_net is not None:
+    split_inputs["actual"] = (ACT_BRIEF, np.maximum(-actual_net, 0.0),
+                              np.maximum(actual_net, 0.0))
+co2_split = {
+    key: split_emissions_by_interval(chg, dis, comp.carbon_tonnes_per_mwh, dt_hours, month)
+    for key, (_, chg, dis) in split_inputs.items()}
+
+if split_by_month:
+    split_choice = st.radio("Monthly breakdown for", list(split_inputs), horizontal=True,
+                            format_func=lambda key: split_inputs[key][0],
+                            index=len(split_inputs) - 1 if actual_net is not None else 0)
+    loss_i, timing_i = co2_split[split_choice]
+    months = sorted(set(month))
+    monthly = [(np.sum(loss_i[month == k]), np.sum(timing_i[month == k])) for k in months]
+    st.plotly_chart(
+        co2_split_figure([pd.Timestamp(k + "-01").strftime("%b %Y") for k in months],
+                         [v[0] for v in monthly], [v[1] for v in monthly],
+                         f"CO2 impact by month, {split_inputs[split_choice][0]}"),
+        width="stretch")
+    undefined = [k for k, v in zip(months, monthly) if np.isnan(v[0])]
+    if undefined:
+        st.warning("No split shown for " + ", ".join(undefined)
+                   + ": the battery discharged but never charged in that month.")
+    st.caption("Each month uses its own average MOER and efficiency, so monthly losses and "
+               "timing can sum to slightly different figures than the full-period table. The "
+               "net always matches. "
+               "The first and last months may be partial.")
 
 # Data-quality tripwires
 neg = int(np.sum(price < 0))
@@ -822,6 +968,9 @@ out = pd.DataFrame({
 })
 if actual_net is not None:
     out["actual_net_mw"] = actual_net
+for _key, (_loss, _timing) in co2_split.items():
+    out[f"{_key}_loss_co2_tonnes"] = _loss
+    out[f"{_key}_timing_co2_tonnes"] = _timing
 
 # Provenance as a comment header rather than repeated columns: a downloaded file
 # gets forwarded, and without this nothing in it says which market or carbon price
@@ -852,15 +1001,23 @@ meta = [
     ("terminal_soc_locked", terminal_soc),
     ("chunking", f"{CHUNK_DAYS}d chunks, {CHUNK_OVERLAP_DAYS}d overlap"
                  if _chunked else "none (solved whole)"),
-    ("mip_gap", MIP_GAP),
+    ("co2_split_columns_basis", "calendar month" if split_by_month else "full period"),
+    ("mip_gap", solver_gap),
     ("solve_time_limit_s", SOLVE_TIME_LIMIT),
     ("result_marginal_abatement_cost_per_tonne", f"{carbon_price:g}"),
     ("result_average_abatement_cost_per_tonne",
      "n/a" if np.isnan(comp.abatement_cost_per_tonne)
      else f"{comp.abatement_cost_per_tonne:.4f}"),
     ("result_tonnes_abated", f"{comp.tonnes_abated:.4f}"),
-    ("result_revenue_foregone", f"{comp.revenue_foregone:.2f}"),
+    ("result_net_revenue_foregone", f"{comp.revenue_foregone:.2f}"),
 ]
+for _key, _m in [("baseline", bm), ("carbon_aware", cm), ("carbon_max", cmx)] + (
+        [("actual", am)] if actual_net is not None else []):
+    meta += [
+        (f"result_{_key}_full_period_net_co2_tonnes", f"{_m.net_emissions_tonnes:.4f}"),
+        (f"result_{_key}_full_period_loss_co2_tonnes", f"{_m.loss_emissions_tonnes:.4f}"),
+        (f"result_{_key}_full_period_timing_co2_tonnes", f"{_m.timing_emissions_tonnes:.4f}"),
+    ]
 header = "".join(f"# {k}: {v}\n" for k, v in meta)
 header += "# read with: pandas.read_csv(path, comment='#')\n"
 
@@ -873,6 +1030,9 @@ st.download_button("Download dispatch CSV", header + buf.getvalue(),
 st.caption(
     f"Includes all three modelled dispatches"
     + (" and the metered series" if actual_net is not None else "")
+    + ", each with two CO2 columns: induced by round-trip losses, and charge/discharge "
+      "timing (negative = avoided). They sum to the net, and by month to the monthly chart "
+      "when one is shown"
     + f". Run parameters are written as `#` comment lines at the top — read the file "
       f"with `pandas.read_csv(path, comment='#')`."
 )
@@ -896,7 +1056,7 @@ if compute_curve:
             st.caption("Tradeoff curve unavailable: this scenario has ~zero max revenue or ~zero "
                        "avoidable CO2, so the percentages are undefined.")
         else:
-            # x = REALIZED abatement cost = revenue foregone / tonnes abated (same as the
+            # x = REALIZED abatement cost = net revenue foregone / tonnes abated (same as the
             # headline metric). x=0 is the Model A (price-only) endpoint.
             with np.errstate(divide="ignore", invalid="ignore"):
                 realized_cost = np.where(fr.tonnes_abated > 1e-9,
@@ -907,9 +1067,9 @@ if compute_curve:
             xr, y_rev, y_co2 = realized_cost[order], y_rev[order], y_co2[order]
 
             fig_mac = make_subplots(specs=[[{"secondary_y": True}]])
-            fig_mac.add_trace(go.Scatter(x=xr, y=y_rev, name="% of max revenue",
+            fig_mac.add_trace(go.Scatter(x=xr, y=y_rev, name="% of max net revenue",
                                          mode="lines+markers", line=dict(color=BASELINE_COLOR),
-                                         hovertemplate="revenue %{y:.1f}%<br>$%{x:.1f}/t<extra></extra>"),
+                                         hovertemplate="net revenue %{y:.1f}%<br>$%{x:.1f}/t<extra></extra>"),
                               secondary_y=False)
             fig_mac.add_trace(go.Scatter(x=xr, y=y_co2, name="% of optimal CO2",
                                          mode="lines+markers", line=dict(color=CARBON_COLOR),
@@ -926,9 +1086,9 @@ if compute_curve:
             lo = min(0.0, np.floor(np.nanmin(allv) / 25) * 25)
             hi = max(100.0, np.ceil(np.nanmax(allv) / 25) * 25)
             fig_mac.update_xaxes(
-                title_text="Average abatement cost<br><sub>revenue foregone per tonne "
+                title_text="Average abatement cost<br><sub>net revenue foregone per tonne "
                            "of CO2 abated ($/tonne)</sub>")
-            fig_mac.update_yaxes(title_text="% of max revenue", secondary_y=False, range=[lo, hi],
+            fig_mac.update_yaxes(title_text="% of max net revenue", secondary_y=False, range=[lo, hi],
                                  dtick=25, color=BASELINE_COLOR,
                                  tickfont=dict(color=BASELINE_COLOR), title_font=dict(color=BASELINE_COLOR))
             fig_mac.update_yaxes(title_text="% of optimal CO2", secondary_y=True, range=[lo, hi],
@@ -938,7 +1098,7 @@ if compute_curve:
                                   legend=dict(orientation="h", y=-0.2), margin=dict(t=40, b=40))
             st.plotly_chart(fig_mac, width="stretch")
             st.caption(
-                "Average abatement cost is revenue foregone / tonnes abated, across all "
+                "Average abatement cost is revenue foregone (after cycle cost) / tonnes abated, across all "
                 "abatement — lower than the marginal cost that produced it, because the "
                 "cheaper tonnes are included. Dotted lines mark the price-optimized "
                 "(\\$0/t) and price+CO2 co-optimized operating points."

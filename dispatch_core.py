@@ -79,12 +79,16 @@ class DispatchResult:
 class Metrics:
     """Dispatch scored against the real price and carbon signals."""
 
-    revenue: float                # $ (positive = net earnings)
+    revenue: float                # $ from the market, before cycle cost
+    net_revenue: float            # revenue - cycle cost; what the solver maximizes
     net_emissions_tonnes: float   # tonnes CO2 (positive = added, negative = avoided)
     mwh_discharged: float
     mwh_charged: float
     equiv_cycles: float
     simultaneous_intervals: int
+    # net_emissions_tonnes itemized; the two sum to it. See split_emissions.
+    loss_emissions_tonnes: float
+    timing_emissions_tonnes: float
 
 
 @dataclass
@@ -98,7 +102,7 @@ class Comparison:
     carbon_aware_metrics: Metrics
     carbon_max_metrics: Metrics
     tonnes_abated: float                       # baseline_emis - carbon_aware_emis
-    revenue_foregone: float                    # baseline_rev - carbon_aware_rev
+    revenue_foregone: float                    # baseline - carbon_aware net_revenue
     abatement_cost_per_tonne: float            # revenue_foregone / tonnes_abated
     max_avoided_tonnes: float                  # CO2 avoided by the carbon-max dispatch
     dt: float
@@ -404,12 +408,67 @@ def solve_chunked(
     )
 
 
-def evaluate(dispatch, price, carbon_tonnes_per_mwh, dt, energy_mwh):
+def split_emissions_by_interval(charge_mw, discharge_mw, carbon_tonnes_per_mwh, dt,
+                                groups=None):
+    """Per-interval ``(loss, timing)`` arrays, tonnes CO2; positive = induced.
+
+    With C, D the MWh charged and discharged in a group, a share ``D / C`` of each
+    charged MWh is returned and the rest is lost::
+
+        loss_t   = (1 - D/C) * carbon_t * c_t * dt
+        timing_t =      D/C  * carbon_t * c_t * dt  -  carbon_t * d_t * dt
+
+    Each row sums to that interval's net emissions. Summed over a group, with m_c, m_d
+    the charge- and discharge-weighted mean carbon rates, they become::
+
+        loss   = m_c * (C - D)      energy bought but never returned to the grid
+        timing = (m_c - m_d) * D    returned energy, moved between cleaner/dirtier hours
+
+    ``groups`` is an optional label per interval (e.g. calendar month); each group uses
+    its own D/C, and None treats the horizon as one group. Because D/C differs between
+    groups, grouped terms sum to slightly different totals than ungrouped ones, though
+    net emissions always agree. C - D also includes any net change in stored energy, so
+    groups should be long relative to the battery's duration (months, not days).
+
+    A group that discharges without ever charging has no defined split: NaN.
+    """
+    charge = np.asarray(charge_mw, dtype=float) * dt
+    discharge = np.asarray(discharge_mw, dtype=float) * dt
+    carbon = np.asarray(carbon_tonnes_per_mwh, dtype=float)
+    if groups is None:
+        codes, n_groups = np.zeros(charge.size, dtype=int), 1
+    else:
+        labels, codes = np.unique(np.asarray(groups), return_inverse=True)
+        n_groups = labels.size
+    charged = np.bincount(codes, weights=charge, minlength=n_groups)
+    discharged = np.bincount(codes, weights=discharge, minlength=n_groups)
+    # Never charged: 0 returned if idle, undefined if it discharged anyway.
+    returned = np.where(discharged > 0, np.nan, 0.0)
+    np.divide(discharged, charged, out=returned, where=charged > 0)
+    returned = returned[codes]
+    charge_tonnes = carbon * charge
+    return ((1.0 - returned) * charge_tonnes,
+            returned * charge_tonnes - carbon * discharge)
+
+
+def split_emissions(charge_mw, discharge_mw, carbon_tonnes_per_mwh, dt):
+    """Whole-horizon ``(loss_tonnes, timing_tonnes)``. See split_emissions_by_interval."""
+    loss, timing = split_emissions_by_interval(
+        charge_mw, discharge_mw, carbon_tonnes_per_mwh, dt)
+    return float(np.sum(loss)), float(np.sum(timing))
+
+
+def evaluate(dispatch, price, carbon_tonnes_per_mwh, dt, energy_mwh, cycle_cost=0.0):
     """Score a dispatch against the real price ($/MWh) and carbon (tonnes/MWh) signals.
 
     ``carbon_tonnes_per_mwh`` must already be in tonnes CO2 per MWh (unit
     conversion happens in :func:`run_comparison`). Any dispatch can be scored
     against both signals, so a carbon-aware dispatch still reports real dollars.
+
+    ``cycle_cost`` ($/MWh discharged) must match the one the dispatch was solved with.
+    ``net_revenue`` subtracts it, and abatement costs are built on that figure: the
+    solver trades cycling against carbon, so leaving it out can put the average
+    abatement cost above the marginal one, or make it negative.
     """
     price = np.asarray(price, dtype=float)
     carbon = np.asarray(carbon_tonnes_per_mwh, dtype=float)
@@ -425,14 +484,18 @@ def evaluate(dispatch, price, carbon_tonnes_per_mwh, dt, energy_mwh):
     mwh_charged = float(np.sum(c * dt))
     equiv_cycles = mwh_discharged / energy_mwh if energy_mwh else float("nan")
     simultaneous = int(np.sum((c > _TOL) & (d > _TOL)))
+    loss_t, timing_t = split_emissions(c, d, carbon, dt)
 
     return Metrics(
         revenue=revenue,
+        net_revenue=revenue - cycle_cost * mwh_discharged,
         net_emissions_tonnes=net_emissions,
         mwh_discharged=mwh_discharged,
         mwh_charged=mwh_charged,
         equiv_cycles=equiv_cycles,
         simultaneous_intervals=simultaneous,
+        loss_emissions_tonnes=loss_t,
+        timing_emissions_tonnes=timing_t,
     )
 
 
@@ -509,12 +572,12 @@ def run_comparison(
     cmax = solve(carbon_price_per_tonne * carbon_tonnes, **common)
     _p(1.0, "Scoring scenarios…")
 
-    base_m = evaluate(base, price, carbon_tonnes, dt, energy_mwh)
-    ca_m = evaluate(ca, price, carbon_tonnes, dt, energy_mwh)
-    cmax_m = evaluate(cmax, price, carbon_tonnes, dt, energy_mwh)
+    base_m = evaluate(base, price, carbon_tonnes, dt, energy_mwh, cycle_cost)
+    ca_m = evaluate(ca, price, carbon_tonnes, dt, energy_mwh, cycle_cost)
+    cmax_m = evaluate(cmax, price, carbon_tonnes, dt, energy_mwh, cycle_cost)
 
     tonnes_abated = base_m.net_emissions_tonnes - ca_m.net_emissions_tonnes
-    revenue_foregone = base_m.revenue - ca_m.revenue
+    revenue_foregone = base_m.net_revenue - ca_m.net_revenue
     abatement = (
         revenue_foregone / tonnes_abated if abs(tonnes_abated) > _TOL else float("nan")
     )
@@ -538,7 +601,8 @@ def run_comparison(
     )
 
 
-def evaluate_actual(net_mw, price, carbon, dt, energy_mwh, carbon_units="lbs/MWh"):
+def evaluate_actual(net_mw, price, carbon, dt, energy_mwh, carbon_units="lbs/MWh",
+                    cycle_cost=0.0):
     """Score a metered net-dispatch series (+ = discharge, - = charge).
 
     Reconstructs charge/discharge from the net (assuming no simultaneous
@@ -557,12 +621,15 @@ def evaluate_actual(net_mw, price, carbon, dt, energy_mwh, carbon_units="lbs/MWh
         objective=float("nan"), n_binaries=0, solve_s=0.0,
         status="metered", success=True,
     )
-    return evaluate(disp, price, carbon_tonnes, dt, energy_mwh)
+    return evaluate(disp, price, carbon_tonnes, dt, energy_mwh, cycle_cost)
 
 
 @dataclass
 class Frontier:
-    """Marginal abatement cost curve: price-only -> carbon-max, swept over carbon price."""
+    """Marginal abatement cost curve: price-only -> carbon-max, swept over carbon price.
+
+    All revenue figures are net of cycle cost (Metrics.net_revenue).
+    """
 
     carbon_prices: np.ndarray          # $/tonne swept (== marginal abatement cost)
     tonnes_abated: np.ndarray          # cumulative, vs the price-only baseline
@@ -641,7 +708,7 @@ def abatement_frontier(
 
     solve = solve_fn or solve_dispatch
     base = solve(price, **common)
-    base_m = evaluate(base, price, carbon_tonnes, dt, energy_mwh)
+    base_m = evaluate(base, price, carbon_tonnes, dt, energy_mwh, cycle_cost)
 
     n_pts = len(carbon_prices)
     if _progress is not None:
@@ -649,11 +716,11 @@ def abatement_frontier(
     abated, foregone, net_emissions, revenue = [], [], [], []
     for i, cp in enumerate(carbon_prices):
         disp = solve(price + cp * carbon_tonnes, **common)
-        m = evaluate(disp, price, carbon_tonnes, dt, energy_mwh)
+        m = evaluate(disp, price, carbon_tonnes, dt, energy_mwh, cycle_cost)
         abated.append(base_m.net_emissions_tonnes - m.net_emissions_tonnes)
-        foregone.append(base_m.revenue - m.revenue)
+        foregone.append(base_m.net_revenue - m.net_revenue)
         net_emissions.append(m.net_emissions_tonnes)
-        revenue.append(m.revenue)
+        revenue.append(m.net_revenue)
         if _progress is not None:
             _progress((i + 2) / (n_pts + 1), f"curve point {i + 1}/{n_pts}…")
 
@@ -678,7 +745,7 @@ def abatement_frontier(
         marginal_cost=marginal,
         revenue=revenue,
         avoided_tonnes=avoided_tonnes,
-        baseline_revenue=base_m.revenue,
+        baseline_revenue=base_m.net_revenue,
         baseline_avoided_tonnes=baseline_avoided,
         max_avoided_tonnes=max_avoided,
         capture_fraction=capture,
@@ -722,11 +789,11 @@ def target_value(kind, baseline_metrics, metrics):
     revenue) rather than a sentinel, so callers must filter explicitly.
     """
     abated = baseline_metrics.net_emissions_tonnes - metrics.net_emissions_tonnes
-    foregone = baseline_metrics.revenue - metrics.revenue
+    foregone = baseline_metrics.net_revenue - metrics.net_revenue
     if kind == "average_cost":
         return foregone / abated if abated > _TOL else float("nan")
     if kind == "pct_revenue_foregone":
-        base_rev = baseline_metrics.revenue
+        base_rev = baseline_metrics.net_revenue
         return 100.0 * foregone / base_rev if abs(base_rev) > _TOL else float("nan")
     if kind == "marginal_cost":
         raise ValueError("marginal_cost needs no inversion -- lambda is the value")
@@ -808,13 +875,14 @@ def solve_for_target(
             _progress(min(n_done / total, 1.0), msg)
 
     _tick("Solving the price-only baseline…")
-    base_m = evaluate(solve(price, **common), price, carbon_tonnes, dt, energy_mwh)
+    base_m = evaluate(solve(price, **common), price, carbon_tonnes, dt, energy_mwh,
+                      cycle_cost)
     n_done += 1
 
     def value_at(lam):
         nonlocal n_done
         m = evaluate(solve(price + lam * carbon_tonnes, **common),
-                     price, carbon_tonnes, dt, energy_mwh)
+                     price, carbon_tonnes, dt, energy_mwh, cycle_cost)
         n_done += 1
         return target_value(target_kind, base_m, m)
 

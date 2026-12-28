@@ -122,9 +122,12 @@ revenue foregone), the tool reports the **realized** abatement cost from the two
 dispatches:
 
 ```
-abatement_cost = (baseline_revenue - carbon_aware_revenue)
+abatement_cost = (baseline_net_revenue - carbon_aware_net_revenue)
                  / (baseline_emissions - carbon_aware_emissions)
 ```
+
+Net revenue is market revenue minus `cycle_cost` times MWh discharged — the same
+objective the solver uses, so changes in battery wear count toward the cost.
 
 This is an **average** cost over all abatement achieved, so it sits below the
 `carbon_price` you dialed in — that input is a *marginal* willingness to pay, and
@@ -172,20 +175,20 @@ term, so they usually carry fewer binaries than A — C is typically a pure LP.
 ### Solver bounds
 
 Large inputs are bounded rather than solved to proven optimality: `mip_gap`
-(1% in the UI) and `time_limit` (30 s per solve). Proving optimality is what
-explodes — on a week of CAISO data at ~765 binaries it takes minutes, against
-well under a second at a 1% gap. A feasible incumbent is accepted when a bound
+(in the UI, 0.01% up to 2,500 intervals and 0.1% beyond) and `time_limit` (30 s per
+solve). Proving optimality is what explodes — on a week of CAISO data at ~765
+binaries it takes minutes, against a second or so at a 0.01% gap. A feasible incumbent is accepted when a bound
 stops the solve early.
 
 One consequence worth knowing when comparing two runs: with a nonzero gap neither
 result is a proven optimum, so a *smaller* problem can report slightly more value
 than a larger one that contains it. That is the gap, not an inconsistency.
 
-Measured effect of the 1% gap on the headline metric, across the four test weeks:
-average abatement cost moves by at most 2.7% against a tight-gap solve, and under
-1% in three of four. Revenue foregone is a small difference between two large
-revenues, so it amplifies the gap roughly 30-400x in principle — but the errors on
-the two scenarios correlate almost exactly and cancel.
+The gap matters because revenue foregone is a small difference between two large
+revenues. At a 1% gap the synthetic demo week reported an average abatement cost of
+-$25/tonne where the tight-gap answer is +$23. On 35-day chunks of 5-minute data, 0.1%
+took no longer than 1%, while 0.01% took about ten times longer where negative prices
+are common, which is why the longer horizons use the looser setting.
 
 ### Long horizons: chunked solving
 
@@ -426,7 +429,7 @@ Recording them so they are not rediscovered and re-proposed:
   for a NYISO year with 205 — a 61x difference in binary count for no measurable
   time. The LP relaxation is already nearly integral, so branch-and-bound
   terminates almost at once. Peak memory tracks interval count, not binaries, so
-  there is nothing to win there either. And with the default `cycle_cost = 0`,
+  there is nothing to win there either. And at `cycle_cost = 0`,
   `T = 0` and the narrowed guard is identical to the current one.
 - **Solving the LP first and accepting it when `simultaneous_intervals == 0`,**
   which would be a valid proof of MILP optimality. The LP is not reliably faster:
