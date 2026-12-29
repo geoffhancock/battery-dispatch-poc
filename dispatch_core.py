@@ -565,6 +565,7 @@ def run_comparison(
     mip_gap=None,
     time_limit=None,
     solve_fn=None,
+    carbon_max_solve_fn=None,
     _progress=None,
 ):
     """Run baseline (price-only) and carbon-aware dispatch, return the comparison.
@@ -576,6 +577,9 @@ def run_comparison(
 
     ``mip_gap`` / ``time_limit`` bound the solver (see solve_dispatch) -- important
     at large scale, where the negative-price guard adds many binaries.
+
+    ``carbon_max_solve_fn`` solves the CO2-only reference when it should differ from
+    ``solve_fn`` -- a dispatch rule for A and B, say, against a perfect-foresight C.
     """
     price = np.asarray(price, dtype=float)
     carbon = np.asarray(carbon, dtype=float)
@@ -612,7 +616,7 @@ def run_comparison(
     # weighed against the cost of carbon exactly as in B. (A raw tonnes signal would
     # be unit-incompatible with cycle_cost; zeroing cycle_cost would over-cycle.)
     _p(2 / 3, "Solving C: CO2-only…")
-    cmax = solve(carbon_price_per_tonne * carbon_tonnes, **common)
+    cmax = (carbon_max_solve_fn or solve)(carbon_price_per_tonne * carbon_tonnes, **common)
     _p(1.0, "Scoring scenarios…")
 
     base_m = evaluate(base, price, carbon_tonnes, dt, energy_mwh, cycle_cost)
