@@ -53,7 +53,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import Bounds, LinearConstraint, milp
+from scipy.optimize import Bounds, LinearConstraint, linprog, milp
 from scipy.sparse import coo_matrix
 from scipy.stats import spearmanr
 
@@ -61,9 +61,17 @@ from scipy.stats import spearmanr
 _TOL = 1e-6
 
 
+class SolveFailedError(RuntimeError):
+    """A solve that everything else is measured against returned no answer."""
+
+
 @dataclass
 class DispatchResult:
-    """Raw solver output. All power arrays are MW, soc is MWh, length n."""
+    """Raw solver output. All power arrays are MW, soc is MWh, length n.
+
+    When ``success`` is False there is no dispatch, and every array is NaN rather
+    than zero so it cannot be mistaken for a battery that chose to sit idle.
+    """
 
     charge_mw: np.ndarray
     discharge_mw: np.ndarray
@@ -85,7 +93,7 @@ class Metrics:
     mwh_discharged: float
     mwh_charged: float
     equiv_cycles: float
-    simultaneous_intervals: int
+    simultaneous_intervals: float  # a count; NaN when the solve failed
     # net_emissions_tonnes itemized; the two sum to it. See split_emissions.
     loss_emissions_tonnes: float
     timing_emissions_tonnes: float
@@ -110,6 +118,26 @@ class Comparison:
     carbon_tonnes_per_mwh: np.ndarray = field(repr=False)
     baseline_signal: np.ndarray = field(repr=False)
     carbon_aware_signal: np.ndarray = field(repr=False)
+
+
+def _failed_result(n, n_binaries, solve_s, status):
+    return DispatchResult(
+        charge_mw=np.full(n, np.nan), discharge_mw=np.full(n, np.nan),
+        soc_mwh=np.full(n, np.nan), objective=float("nan"), n_binaries=n_binaries,
+        solve_s=solve_s, status=status, success=False,
+    )
+
+
+def _clip_soc(value, soc_min, energy_mwh, message):
+    """Move an SOC that misses its limits by solver rounding back onto the limit.
+
+    A chunk's final SOC is the next chunk's starting SOC, and the solver only honors
+    bounds to a small tolerance. A larger miss (or NaN) is a real error and raises.
+    """
+    tol = _TOL * max(1.0, energy_mwh)
+    if not (soc_min <= energy_mwh and soc_min - tol <= value <= energy_mwh + tol):
+        raise ValueError(message)
+    return min(max(value, soc_min), energy_mwh)
 
 
 def solve_dispatch(
@@ -143,7 +171,9 @@ def solve_dispatch(
         Discharge power limit (MW). If None, the battery is symmetric and the
         discharge limit equals ``power_mw``.
     soc_init, soc_min : float
-        Initial and minimum state of charge in MWh.
+        Initial and minimum state of charge in MWh. A ``soc_init`` outside
+        ``[soc_min, energy_mwh]`` by no more than rounding error is moved to the limit;
+        anything further out raises.
     cycle_cost : float
         Penalty in $/MWh of energy *discharged* (throughput / degradation proxy).
     terminal_soc : bool
@@ -177,8 +207,8 @@ def solve_dispatch(
     P_d = float(power_mw if power_discharge_mw is None else power_discharge_mw)
     if energy_mwh <= 0 or P_c <= 0 or P_d <= 0:
         raise ValueError("charge/discharge power and energy_mwh must be positive")
-    if not (soc_min <= soc_init <= energy_mwh):
-        raise ValueError("require soc_min <= soc_init <= energy_mwh")
+    soc_init = _clip_soc(soc_init, soc_min, energy_mwh,
+                         "require soc_min <= soc_init <= energy_mwh")
 
     eta = np.sqrt(rte)
 
@@ -238,9 +268,9 @@ def solve_dispatch(
     ub[si] = energy_mwh
     if terminal_soc:
         target = soc_init if terminal_soc_value is None else float(terminal_soc_value)
-        if not (soc_min <= target <= energy_mwh):
-            raise ValueError(
-                f"terminal SOC target {target} outside [{soc_min}, {energy_mwh}]")
+        target = _clip_soc(
+            target, soc_min, energy_mwh,
+            f"terminal SOC target {target} outside [{soc_min}, {energy_mwh}]")
         lb[si[-1]] = target
         ub[si[-1]] = target
     if k:
@@ -261,16 +291,24 @@ def solve_dispatch(
     t0 = time.perf_counter()
     res = milp(c=c_obj, constraints=constraints, bounds=bounds, integrality=integrality,
                options=options)
+    status = res.message
+    # With no binaries this is a plain LP, and milp occasionally stalls on one until the
+    # time limit without returning anything. Interior point solves those in about a
+    # second and reaches the same optimum.
+    if res.x is None and k == 0:
+        lp = linprog(c_obj, A_eq=A_soc.tocsc(), b_eq=soc_rhs, bounds=np.c_[lb, ub],
+                     method="highs-ipm",
+                     options={} if time_limit is None else {"time_limit": time_limit})
+        if lp.success:
+            res, status = lp, f"{lp.message} (interior point, after milp: {res.message})"
+        else:
+            status = f"{res.message} (interior point retry: {lp.message})"
     solve_s = time.perf_counter() - t0
 
     # res.x may hold a feasible (near-optimal) incumbent even when a gap/time limit
     # stopped the solve before proving optimality; accept it if present.
     if res.x is None:
-        return DispatchResult(
-            charge_mw=np.zeros(n), discharge_mw=np.zeros(n), soc_mwh=np.full(n, np.nan),
-            objective=float("nan"), n_binaries=k, solve_s=solve_s,
-            status=res.message, success=False,
-        )
+        return _failed_result(n, k, solve_s, status)
 
     x = res.x
     return DispatchResult(
@@ -280,7 +318,7 @@ def solve_dispatch(
         objective=-res.fun,
         n_binaries=k,
         solve_s=solve_s,
-        status=res.message,
+        status=status,
         success=True,
     )
 
@@ -389,11 +427,7 @@ def solve_chunked(
                       f"Chunk {i + 1} of {len(spans)}…")
 
     if failures:
-        return DispatchResult(
-            charge_mw=np.zeros(n), discharge_mw=np.zeros(n), soc_mwh=np.full(n, np.nan),
-            objective=float("nan"), n_binaries=n_bin, solve_s=solve_s,
-            status="; ".join(failures), success=False,
-        )
+        return _failed_result(n, n_bin, solve_s, "; ".join(failures))
 
     # Recomputed from the stitched dispatch: each chunk's own objective covers its
     # overlap tail, which is discarded, so the per-chunk values do not sum correctly.
@@ -469,7 +503,16 @@ def evaluate(dispatch, price, carbon_tonnes_per_mwh, dt, energy_mwh, cycle_cost=
     ``net_revenue`` subtracts it, and abatement costs are built on that figure: the
     solver trades cycling against carbon, so leaving it out can put the average
     abatement cost above the marginal one, or make it negative.
+
+    A dispatch with ``success=False`` scores NaN on every metric, whatever its arrays hold.
     """
+    if not dispatch.success:
+        nan = float("nan")
+        return Metrics(
+            revenue=nan, net_revenue=nan, net_emissions_tonnes=nan, mwh_discharged=nan,
+            mwh_charged=nan, equiv_cycles=nan, simultaneous_intervals=nan,
+            loss_emissions_tonnes=nan, timing_emissions_tonnes=nan,
+        )
     price = np.asarray(price, dtype=float)
     carbon = np.asarray(carbon_tonnes_per_mwh, dtype=float)
     c = dispatch.charge_mw
@@ -628,7 +671,9 @@ def evaluate_actual(net_mw, price, carbon, dt, energy_mwh, carbon_units="lbs/MWh
 class Frontier:
     """Marginal abatement cost curve: price-only -> carbon-max, swept over carbon price.
 
-    All revenue figures are net of cycle cost (Metrics.net_revenue).
+    All revenue figures are net of cycle cost (Metrics.net_revenue). A sweep point whose
+    solve failed is NaN in every per-point array, and the maximum is taken over the
+    points that solved.
     """
 
     carbon_prices: np.ndarray          # $/tonne swept (== marginal abatement cost)
@@ -641,6 +686,11 @@ class Frontier:
     baseline_avoided_tonnes: float     # CO2 avoided by price-only dispatch (vs idle)
     max_avoided_tonnes: float          # CO2 avoided by the carbon-max dispatch
     capture_fraction: float            # baseline_avoided / max_avoided
+
+    @property
+    def solved(self):
+        """Boolean mask of the sweep points whose solve succeeded."""
+        return np.isfinite(self.revenue)
 
 
 def default_carbon_prices(price, carbon_tonnes_per_mwh, n=10, headroom=8.0, skew=2.0):
@@ -660,6 +710,13 @@ def default_carbon_prices(price, carbon_tonnes_per_mwh, n=10, headroom=8.0, skew
     lam_max = headroom * (p_span if p_span > 0 else abs(np.mean(price)) or 1.0) / c_span
     t = np.linspace(0.0, 1.0, n)
     return lam_max * t ** skew
+
+
+def _solve_baseline(solve, price, common):
+    base = solve(price, **common)
+    if not base.success:
+        raise SolveFailedError(f"price-only baseline did not solve: {base.status}")
+    return base
 
 
 def abatement_frontier(
@@ -691,6 +748,9 @@ def abatement_frontier(
     and ``revenue_foregone`` are the *incremental* carbon and cost of being
     carbon-aware. ``capture_fraction`` is how much of the maximum avoidable CO2 the
     price-only dispatch already gets for free.
+
+    A sweep point whose solve fails is NaN. A failed baseline raises
+    :class:`SolveFailedError`, since every other number is measured against it.
     """
     price = np.asarray(price, dtype=float)
     carbon = np.asarray(carbon, dtype=float)
@@ -707,7 +767,7 @@ def abatement_frontier(
     )
 
     solve = solve_fn or solve_dispatch
-    base = solve(price, **common)
+    base = _solve_baseline(solve, price, common)
     base_m = evaluate(base, price, carbon_tonnes, dt, energy_mwh, cycle_cost)
 
     n_pts = len(carbon_prices)
@@ -735,7 +795,9 @@ def abatement_frontier(
     marginal = np.where(np.abs(d_a) > _TOL, np.diff(f_s) / np.where(d_a == 0, np.nan, d_a), np.nan)
 
     baseline_avoided = -base_m.net_emissions_tonnes
-    max_avoided = -min(net_emissions)          # most CO2 avoided over the sweep (top of curve)
+    # Most CO2 avoided over the sweep (top of curve), among the points that solved.
+    solved = avoided_tonnes[np.isfinite(avoided_tonnes)]
+    max_avoided = float(solved.max()) if solved.size else float("nan")
     capture = baseline_avoided / max_avoided if abs(max_avoided) > _TOL else float("nan")
 
     return Frontier(
@@ -780,6 +842,7 @@ class TargetSolution:
     reachable_max: float       # largest achievable value of the metric (NaN if none)
     n_solves: int
     note: str                  # why the target was missed; "" when reached
+    n_failed: int = 0          # carbon prices tried whose solve returned no answer
 
 
 def target_value(kind, baseline_metrics, metrics):
@@ -846,6 +909,10 @@ def solve_for_target(
     be repeated. With a frontier supplied the cost drops to at most ``1 + max_iter``
     solves, all of which the cache can serve; without one it is ``1 + n_bracket +
     max_iter``.
+
+    A failed baseline raises :class:`SolveFailedError`. Any other failed solve is counted
+    in ``n_failed`` and carries no information about where the target lies, so it never
+    moves the search bounds.
     """
     if target_kind not in ("average_cost", "pct_revenue_foregone"):
         raise ValueError(
@@ -875,16 +942,29 @@ def solve_for_target(
             _progress(min(n_done / total, 1.0), msg)
 
     _tick("Solving the price-only baseline…")
-    base_m = evaluate(solve(price, **common), price, carbon_tonnes, dt, energy_mwh,
-                      cycle_cost)
+    base_m = evaluate(_solve_baseline(solve, price, common), price, carbon_tonnes, dt,
+                      energy_mwh, cycle_cost)
     n_done += 1
+    n_failed = 0 if frontier is None else int(np.sum(~frontier.solved))
 
     def value_at(lam):
-        nonlocal n_done
-        m = evaluate(solve(price + lam * carbon_tonnes, **common),
-                     price, carbon_tonnes, dt, energy_mwh, cycle_cost)
+        """``(value, solved)``. NaN with solved=True means no abatement at this lambda."""
+        nonlocal n_done, n_failed
+        disp = solve(price + lam * carbon_tonnes, **common)
         n_done += 1
-        return target_value(target_kind, base_m, m)
+        if not disp.success:
+            n_failed += 1
+            return float("nan"), False
+        m = evaluate(disp, price, carbon_tonnes, dt, energy_mwh, cycle_cost)
+        return target_value(target_kind, base_m, m), True
+
+    def _miss_note(reason):
+        # With failed solves the search has holes, so it cannot claim to know why.
+        if not n_failed:
+            return reason
+        return (f"The solver returned no answer at {n_failed} of the carbon prices tried, "
+                "so the target may still be reachable. Values shown cover only the "
+                "solves that finished.")
 
     # ---- Bracket. Reuse an existing sweep when one was handed over; both target
     # metrics are recoverable from the Frontier's own arrays without re-solving.
@@ -908,7 +988,7 @@ def solve_for_target(
         for lam in grid:
             _tick(f"Bracketing: ${lam:,.0f}/tonne…")
             lams.append(float(lam))
-            vals.append(value_at(float(lam)))
+            vals.append(value_at(float(lam))[0])
 
     finite = [(l, v) for l, v in zip(lams, vals) if np.isfinite(v)]
     if not finite:
@@ -916,9 +996,11 @@ def solve_for_target(
             carbon_price=float(grid[-1]), achieved=float("nan"), target=target,
             target_kind=target_kind, reached=False, reachable_min=float("nan"),
             reachable_max=float("nan"), n_solves=n_done,
-            note=("No carbon price produced any abatement, so the target metric is "
-                  "undefined everywhere. The carbon signal may be flat, or too weak "
-                  "to overcome round-trip losses."),
+            note=_miss_note(
+                "No carbon price produced any abatement, so the target metric is "
+                "undefined everywhere. The carbon signal may be flat, or too weak "
+                "to overcome round-trip losses."),
+            n_failed=n_failed,
         )
 
     v_min = min(v for _, v in finite)
@@ -929,9 +1011,11 @@ def solve_for_target(
             carbon_price=l_at_max, achieved=v_max, target=target,
             target_kind=target_kind, reached=False, reachable_min=v_min,
             reachable_max=v_max, n_solves=n_done,
-            note=("Target is above everything this battery and signal can reach. The "
-                  "most any carbon price achieves is the maximum shown; beyond it the "
-                  "dispatch is already fully carbon-optimal."),
+            note=_miss_note(
+                "Target is above everything this battery and signal can reach. The "
+                "most any carbon price achieves is the maximum shown; beyond it the "
+                "dispatch is already fully carbon-optimal."),
+            n_failed=n_failed,
         )
     if target < v_min:
         l_at_min = min((l for l, v in finite if v == v_min))
@@ -939,8 +1023,10 @@ def solve_for_target(
             carbon_price=l_at_min, achieved=v_min, target=target,
             target_kind=target_kind, reached=False, reachable_min=v_min,
             reachable_max=v_max, n_solves=n_done,
-            note=("Target is below the cheapest abatement available. The first tonne "
-                  "the battery gives up revenue for already costs more than this."),
+            note=_miss_note(
+                "Target is below the cheapest abatement available. The first tonne "
+                "the battery gives up revenue for already costs more than this."),
+            n_failed=n_failed,
         )
 
     # ---- Bisect the bracketing pair.
@@ -955,12 +1041,22 @@ def solve_for_target(
             break
 
     best_l, best_v = (lo, lo_v) if np.isfinite(lo_v) else (hi, v_max)
+    # Where in the bracket to try next: the midpoint, then elsewhere in the same bracket
+    # after consecutive failed solves.
+    probes = (0.5, 0.4, 0.6, 0.25, 0.75)
+    misses = 0
     for _ in range(max_iter):
+        if misses == len(probes):
+            break
         if np.isfinite(best_v) and abs(best_v - target) <= rel_tol * max(abs(target), _TOL):
             break
-        mid = 0.5 * (lo + hi)
+        mid = (1.0 - probes[misses]) * lo + probes[misses] * hi
         _tick(f"Refining: ${mid:,.0f}/tonne…")
-        v = value_at(mid)
+        v, solved = value_at(mid)
+        if not solved:
+            misses += 1
+            continue
+        misses = 0
         if not np.isfinite(v):
             lo = mid                      # still in the no-abatement region
             continue
@@ -977,9 +1073,10 @@ def solve_for_target(
     return TargetSolution(
         carbon_price=best_l, achieved=best_v, target=target, target_kind=target_kind,
         reached=bool(hit), reachable_min=v_min, reachable_max=v_max, n_solves=n_done,
-        note=("" if hit else
+        note=("" if hit else _miss_note(
               "The achievable values step rather than vary continuously here, so the "
-              "closest reachable operating point is shown instead of an exact match."),
+              "closest reachable operating point is shown instead of an exact match.")),
+        n_failed=n_failed,
     )
 
 

@@ -21,6 +21,7 @@ from plotly.subplots import make_subplots
 
 from dispatch_core import (
     MASS_PER_TONNE,
+    SolveFailedError,
     abatement_frontier,
     evaluate_actual,
     infer_dt_hours,
@@ -379,18 +380,28 @@ if target_kind is not None:
     # has to bracket the target, not draw smoothly.
     sweep_n = n_points if compute_curve else 6
     _f_prog = st.progress(0.0, text="Sweeping carbon prices…")
-    frontier = abatement_frontier(
-        price, carbon, dt_hours, n_points=sweep_n, **sweep_kw,
-        _progress=lambda f, m: _f_prog.progress(min(f, 1.0), text=m),
-    )
+    try:
+        frontier = abatement_frontier(
+            price, carbon, dt_hours, n_points=sweep_n, **sweep_kw,
+            _progress=lambda f, m: _f_prog.progress(min(f, 1.0), text=m),
+        )
+    except SolveFailedError as exc:
+        _f_prog.empty()
+        st.error(f"Solver failed: {exc}.")
+        st.stop()
     _f_prog.empty()
 
     _t_prog = st.progress(0.0, text="Solving for your target…")
-    target_sol = solve_for_target(
-        price, carbon, dt_hours, target=target_value_in, target_kind=target_kind,
-        frontier=frontier, **sweep_kw,
-        _progress=lambda f, m: _t_prog.progress(min(f, 1.0), text=m),
-    )
+    try:
+        target_sol = solve_for_target(
+            price, carbon, dt_hours, target=target_value_in, target_kind=target_kind,
+            frontier=frontier, **sweep_kw,
+            _progress=lambda f, m: _t_prog.progress(min(f, 1.0), text=m),
+        )
+    except SolveFailedError as exc:
+        _t_prog.empty()
+        st.error(f"Solver failed: {exc}.")
+        st.stop()
     _t_prog.empty()
     carbon_price = target_sol.carbon_price
     unit = "$/tonne" if target_kind == "average_cost" else "%"
@@ -428,6 +439,12 @@ if not (comp.baseline.success and comp.carbon_aware.success):
     st.error(f"Solver failed. Baseline: {comp.baseline.status}. "
              f"Carbon-aware: {comp.carbon_aware.status}.")
     st.stop()
+# Model C is only a reference, so A and B are still worth showing without it.
+c_solved = comp.carbon_max.success
+if not c_solved:
+    st.warning(f"**{CMAX_BRIEF} did not solve**, so it is left out below and '% of max CO2 "
+               f"capture' is unavailable. Models A and B are unaffected. "
+               f"Solver message: {comp.carbon_max.status}.")
 
 # --------------------------------------------------------------------------- #
 # Headline
@@ -458,7 +475,7 @@ metric_specs = [
     ("MWh discharged", "mwh_discharged", "{:,.0f}"),
     ("Simultaneous charge+discharge intervals", "simultaneous_intervals", "{:,.0f}"),
 ]
-scenarios = [(A_BRIEF, bm), (B_BRIEF, cm), (CMAX_BRIEF, cmx)]
+scenarios = [(A_BRIEF, bm), (B_BRIEF, cm)] + ([(CMAX_BRIEF, cmx)] if c_solved else [])
 if actual_net is not None:
     am = evaluate_actual(actual_net, price, carbon, dt_hours, energy_mwh, carbon_units,
                          cycle_cost=cycle_cost)
@@ -469,7 +486,7 @@ max_rev = comp.baseline_metrics.net_revenue  # Model A earns the most, net of cy
 
 
 def _co2_cap(m):
-    return "n/a" if abs(max_av) < 1e-9 else f"{100 * (-m.net_emissions_tonnes) / max_av:,.0f}%"
+    return "n/a" if not c_solved or abs(max_av) < 1e-9 else f"{100 * (-m.net_emissions_tonnes) / max_av:,.0f}%"
 
 
 def _rev_cap(m):
@@ -646,9 +663,10 @@ co2_split = {
     for key, (_, chg, dis) in split_inputs.items()}
 
 if split_by_month:
-    split_choice = st.radio("Monthly breakdown for", list(split_inputs), horizontal=True,
+    split_keys = [key for key in split_inputs if key != "carbon_max" or c_solved]
+    split_choice = st.radio("Monthly breakdown for", split_keys, horizontal=True,
                             format_func=lambda key: split_inputs[key][0],
-                            index=len(split_inputs) - 1 if actual_net is not None else 0)
+                            index=len(split_keys) - 1 if actual_net is not None else 0)
     loss_i, timing_i = co2_split[split_choice]
     months = sorted(set(month))
     monthly = [(np.sum(loss_i[month == k]), np.sum(timing_i[month == k])) for k in months]
@@ -713,9 +731,10 @@ fig.add_trace(go.Scatter(x=x, y=comp.baseline.discharge_mw - comp.baseline.charg
 fig.add_trace(go.Scatter(x=x, y=comp.carbon_aware.discharge_mw - comp.carbon_aware.charge_mw,
                          name=B_SIG, legendgroup="B", showlegend=False,
                          line=dict(color=CARBON_COLOR)), row=2, col=1)
-fig.add_trace(go.Scatter(x=x, y=comp.carbon_max.discharge_mw - comp.carbon_max.charge_mw,
-                         name=CMAX_BRIEF, legendgroup="C",
-                         line=dict(color=MOER_COLOR)), row=2, col=1)
+if c_solved:
+    fig.add_trace(go.Scatter(x=x, y=comp.carbon_max.discharge_mw - comp.carbon_max.charge_mw,
+                             name=CMAX_BRIEF, legendgroup="C",
+                             line=dict(color=MOER_COLOR)), row=2, col=1)
 if actual_net is not None:
     fig.add_trace(go.Scatter(x=x, y=actual_net, name=ACT_BRIEF, legendgroup="Actual",
                              line=dict(color=ACTUAL_COLOR, dash="dash", width=2)), row=2, col=1)
@@ -726,9 +745,10 @@ fig.add_trace(go.Scatter(x=x, y=comp.baseline.soc_mwh / energy_mwh * 100,
 fig.add_trace(go.Scatter(x=x, y=comp.carbon_aware.soc_mwh / energy_mwh * 100,
                          name=B_SIG, legendgroup="B", showlegend=False,
                          line=dict(color=CARBON_COLOR)), row=3, col=1)
-fig.add_trace(go.Scatter(x=x, y=comp.carbon_max.soc_mwh / energy_mwh * 100,
-                         name=CMAX_BRIEF, legendgroup="C", showlegend=False,
-                         line=dict(color=MOER_COLOR)), row=3, col=1)
+if c_solved:
+    fig.add_trace(go.Scatter(x=x, y=comp.carbon_max.soc_mwh / energy_mwh * 100,
+                             name=CMAX_BRIEF, legendgroup="C", showlegend=False,
+                             line=dict(color=MOER_COLOR)), row=3, col=1)
 fig.update_yaxes(title_text="$/MWh", row=1, col=1, secondary_y=False)
 fig.update_yaxes(title_text="MOER (lbs/MWh)", row=1, col=1, secondary_y=True,
                  color=MOER_COLOR, showgrid=False)
@@ -891,8 +911,10 @@ else:
     disp_opts = [A_BRIEF, B_BRIEF, CMAX_BRIEF, "Difference (B - A)"]
     disp_map = {A_BRIEF: base_net, B_BRIEF: ca_net, CMAX_BRIEF: cmax_net,
                 "Difference (B - A)": ca_net - base_net}
+    if not c_solved:
+        disp_opts.remove(CMAX_BRIEF)
     if actual_net is not None:
-        disp_opts.insert(3, ACT_BRIEF)
+        disp_opts.insert(disp_opts.index("Difference (B - A)"), ACT_BRIEF)
         disp_map[ACT_BRIEF] = actual_net
         disp_opts += ["Difference (Actual - A)", "Difference (Actual - B)"]
         disp_map["Difference (Actual - A)"] = actual_net - base_net
@@ -1004,6 +1026,7 @@ meta = [
     ("co2_split_columns_basis", "calendar month" if split_by_month else "full period"),
     ("mip_gap", solver_gap),
     ("solve_time_limit_s", SOLVE_TIME_LIMIT),
+    ("carbon_max_solved", c_solved),
     ("result_marginal_abatement_cost_per_tonne", f"{carbon_price:g}"),
     ("result_average_abatement_cost_per_tonne",
      "n/a" if np.isnan(comp.abatement_cost_per_tonne)
@@ -1028,7 +1051,8 @@ st.download_button("Download dispatch CSV", header + buf.getvalue(),
                              f"{pd.Timestamp.utcnow().strftime('%Y%m%dT%H%M%SZ')}.csv",
                    mime="text/csv")
 st.caption(
-    f"Includes all three modelled dispatches"
+    ("Includes all three modelled dispatches" if c_solved else
+     f"Includes the modelled dispatches ({CMAX_BRIEF} columns are blank because it did not solve)")
     + (" and the metered series" if actual_net is not None else "")
     + ", each with two CO2 columns: induced by round-trip losses, and charge/discharge "
       "timing (negative = avoided). They sum to the net, and by month to the monthly chart "
@@ -1048,21 +1072,38 @@ if compute_curve:
             fr = frontier
         else:
             _cur_prog = st.progress(0.0, text="Computing abatement curve…")
-            fr = abatement_frontier(
-                price, carbon, dt_hours, n_points=n_points, **sweep_kw,
-                _progress=lambda f, m: _cur_prog.progress(min(f, 1.0), text=m))
+            try:
+                fr = abatement_frontier(
+                    price, carbon, dt_hours, n_points=n_points, **sweep_kw,
+                    _progress=lambda f, m: _cur_prog.progress(min(f, 1.0), text=m))
+            except SolveFailedError as exc:
+                _cur_prog.empty()
+                st.error(f"Tradeoff curve unavailable: {exc}.")
+                st.stop()
             _cur_prog.empty()
-        if not (abs(fr.baseline_revenue) > 1e-9 and abs(fr.max_avoided_tonnes) > 1e-9):
+        solved = fr.solved
+        n_skipped = int(np.sum(~solved))
+        if n_skipped and solved.any():
+            st.warning(
+                f"{n_skipped} of {len(solved)} curve points did not solve and are left out."
+                + ("" if solved[-1] else
+                   " The highest carbon price is one of them, so the most CO2 this battery "
+                   "can avoid may be understated and '% of optimal CO2' overstated."))
+        if not solved.any():
+            st.error("Tradeoff curve unavailable: none of its points solved.")
+        elif not (abs(fr.baseline_revenue) > 1e-9 and abs(fr.max_avoided_tonnes) > 1e-9):
             st.caption("Tradeoff curve unavailable: this scenario has ~zero max revenue or ~zero "
                        "avoidable CO2, so the percentages are undefined.")
         else:
             # x = REALIZED abatement cost = net revenue foregone / tonnes abated (same as the
             # headline metric). x=0 is the Model A (price-only) endpoint.
+            # Failed points are dropped first: NaN > 1e-9 is False, so np.where would put
+            # them at $0/tonne.
+            abated, foregone = fr.tonnes_abated[solved], fr.revenue_foregone[solved]
             with np.errstate(divide="ignore", invalid="ignore"):
-                realized_cost = np.where(fr.tonnes_abated > 1e-9,
-                                         fr.revenue_foregone / fr.tonnes_abated, 0.0)
-            y_rev = 100 * fr.revenue / fr.baseline_revenue
-            y_co2 = 100 * fr.avoided_tonnes / fr.max_avoided_tonnes
+                realized_cost = np.where(abated > 1e-9, foregone / abated, 0.0)
+            y_rev = 100 * fr.revenue[solved] / fr.baseline_revenue
+            y_co2 = 100 * fr.avoided_tonnes[solved] / fr.max_avoided_tonnes
             order = np.argsort(realized_cost)
             xr, y_rev, y_co2 = realized_cost[order], y_rev[order], y_co2[order]
 

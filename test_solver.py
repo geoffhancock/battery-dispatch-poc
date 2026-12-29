@@ -9,11 +9,14 @@ import io
 import os
 import re
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import pytest
 
+import dispatch_core
 from dispatch_core import (
+    DispatchResult,
     MASS_PER_TONNE,
     abatement_frontier,
     default_carbon_prices,
@@ -696,6 +699,205 @@ def test_full_year_shared_drive_if_available():
     assert res.success, res.status
     _bounds_hold(res, DT_5MIN, REAL_PARAMS)
     assert res.solve_s < 120 * 1.5, f"solve took {res.solve_s:.1f}s past its bound"
+
+
+# --------------------------------------------------------------------------- #
+# Rounding at chunk seams, and solves that return no answer
+# --------------------------------------------------------------------------- #
+def _chunked_with_shifted_seam(end_soc):
+    """Solve two chunks after overwriting the first one's final SOC with ``end_soc``."""
+    calls = {"n": 0}
+
+    def shifted(signal, **kw):
+        res = solve_dispatch(signal, **kw)
+        calls["n"] += 1
+        if calls["n"] == 1:
+            res.soc_mwh[83] = end_soc
+        return res
+
+    with mock.patch.object(dispatch_core, "solve_dispatch", shifted):
+        return solve_chunked(WEEK_PRICE, dt=1.0, chunk_intervals=84, **PARAMS)
+
+
+def test_chunked_tolerates_rounding_at_a_seam():
+    for end_soc in (-3.55e-15, PARAMS["energy_mwh"] + 1e-10):
+        res = _chunked_with_shifted_seam(end_soc)
+        assert res.success, res.status
+        _bounds_hold(res, 1.0, PARAMS)
+
+
+def test_soc_outside_limits_still_raises():
+    for end_soc in (-0.01, PARAMS["energy_mwh"] + 0.01, float("nan")):
+        with pytest.raises(ValueError, match="soc_init"):
+            _chunked_with_shifted_seam(end_soc)
+        with pytest.raises(ValueError, match="soc_init"):
+            solve_dispatch(PRICE, dt=1.0, **{**PARAMS, "soc_init": end_soc})
+
+
+def _milp_without_answer(**kwargs):
+    return mock.Mock(x=None, fun=None, message="Time limit reached")
+
+
+def test_stalled_lp_falls_back_to_interior_point():
+    price = np.abs(WEEK_PRICE) + 1.0                 # no negatives, so no binaries
+    kw = dict(dt=1.0, cycle_cost=1.0, **PARAMS)
+    expected = solve_dispatch(price, **kw)
+    with mock.patch.object(dispatch_core, "milp", _milp_without_answer):
+        res = solve_dispatch(price, **kw)
+    assert res.success and res.n_binaries == 0
+    assert res.objective == pytest.approx(expected.objective, rel=1e-6)
+    assert "interior point" in res.status
+    _bounds_hold(res, 1.0, PARAMS)
+
+
+def test_stalled_milp_with_binaries_is_a_failure_not_zeros():
+    """Dropping the guard to get an answer would permit the simultaneous exploit."""
+    assert WEEK_PRICE.min() < 0
+    with mock.patch.object(dispatch_core, "milp", _milp_without_answer):
+        whole = solve_dispatch(WEEK_PRICE, dt=1.0, **PARAMS)
+        chunked = solve_chunked(WEEK_PRICE, dt=1.0, chunk_intervals=84, **PARAMS)
+    for res in (whole, chunked):
+        assert not res.success
+        assert np.isnan(res.charge_mw).all() and np.isnan(res.discharge_mw).all()
+
+
+def _failing_on(*calls):
+    """A solve_fn whose nth calls (1-based) fail the way the old solver did: zeros."""
+    seen = {"n": 0}
+
+    def solve(signal, **kw):
+        seen["n"] += 1
+        if seen["n"] not in calls:
+            return solve_dispatch(signal, **kw)
+        n = len(signal)
+        return DispatchResult(
+            charge_mw=np.zeros(n), discharge_mw=np.zeros(n), soc_mwh=np.full(n, np.nan),
+            objective=float("nan"), n_binaries=0, solve_s=0.0,
+            status="Time limit reached", success=False)
+
+    return solve
+
+
+def test_frontier_failed_point_is_nan_and_others_unchanged():
+    kw = dict(dt=1.0, n_points=6, **PARAMS)
+    good = abatement_frontier(WEEK_PRICE, WEEK_CARBON, **kw)
+    for i in (2, 5):                                 # call 1 is the baseline
+        fr = abatement_frontier(WEEK_PRICE, WEEK_CARBON, solve_fn=_failing_on(i + 2), **kw)
+        others = np.arange(6) != i
+        for name in ("tonnes_abated", "revenue_foregone", "revenue", "avoided_tonnes"):
+            got = getattr(fr, name)
+            assert np.isnan(got[i]), name
+            assert np.array_equal(got[others], getattr(good, name)[others]), name
+        assert np.array_equal(fr.solved, others)
+        assert fr.max_avoided_tonnes == good.avoided_tonnes[others].max()
+
+
+def test_frontier_max_ignores_a_failed_point_when_all_others_add_co2():
+    """A false zero would beat every real point here and become the maximum."""
+    kw = dict(dt=1.0, carbon_prices=[0.0, 0.01, 0.02], **PARAMS)
+    carbon = 1200 - WEEK_CARBON / 2                  # cheap hours are the dirty ones
+    good = abatement_frontier(WEEK_PRICE, carbon, **kw)
+    assert good.max_avoided_tonnes < 0
+    fr = abatement_frontier(WEEK_PRICE, carbon, solve_fn=_failing_on(3), **kw)
+    assert fr.max_avoided_tonnes == good.avoided_tonnes[[0, 2]].max()
+
+
+def test_frontier_with_no_solved_points():
+    fr = abatement_frontier(WEEK_PRICE, WEEK_CARBON, dt=1.0, n_points=4,
+                            solve_fn=_failing_on(2, 3, 4, 5), **PARAMS)
+    assert not fr.solved.any()
+    assert np.isnan(fr.max_avoided_tonnes) and np.isnan(fr.capture_fraction)
+
+
+def test_failed_baseline_raises():
+    with pytest.raises(RuntimeError, match="baseline did not solve: Time limit"):
+        abatement_frontier(WEEK_PRICE, WEEK_CARBON, dt=1.0, n_points=4,
+                           solve_fn=_failing_on(1), **PARAMS)
+    with pytest.raises(RuntimeError, match="baseline did not solve: Time limit"):
+        solve_for_target(WEEK_PRICE, WEEK_CARBON, dt=1.0, target=5.0,
+                         target_kind="pct_revenue_foregone", solve_fn=_failing_on(1),
+                         **PARAMS)
+
+
+def test_comparison_failed_carbon_max_is_nan():
+    comp = run_comparison(WEEK_PRICE, WEEK_CARBON, dt=1.0, carbon_price_per_tonne=50.0,
+                          solve_fn=_failing_on(3), **PARAMS)
+    assert np.isnan(comp.max_avoided_tonnes)
+    assert np.isnan(comp.carbon_max_metrics.revenue)
+    assert np.isfinite(comp.abatement_cost_per_tonne)
+
+
+def test_target_search_survives_failed_solves():
+    """The sweep and the refinement each lose a solve; the target is still found."""
+    for kind, target in (("pct_revenue_foregone", 5.0), ("average_cost", 40.0)):
+        for failing in ((3,), (8,), (8, 9), (3, 8)):  # 1 baseline, 2-7 sweep, 8+ refine
+            sol = solve_for_target(WEEK_PRICE, WEEK_CARBON, dt=1.0, target=target,
+                                   target_kind=kind, max_iter=12,
+                                   solve_fn=_failing_on(*failing), **PARAMS)
+            assert sol.reached, (kind, failing, sol)
+            assert sol.n_failed == len(failing), (kind, failing, sol)
+            comp = run_comparison(WEEK_PRICE, WEEK_CARBON, dt=1.0,
+                                  carbon_price_per_tonne=sol.carbon_price, **PARAMS)
+            real = target_value(kind, comp.baseline_metrics, comp.carbon_aware_metrics)
+            assert real == pytest.approx(sol.achieved, abs=1e-6)
+
+
+def test_target_miss_says_when_solves_failed():
+    """A failed solve is not 100% of revenue given up, nor proof of unreachability."""
+    kw = dict(dt=1.0, target=60.0, target_kind="pct_revenue_foregone", **PARAMS)
+    clean = solve_for_target(WEEK_PRICE, WEEK_CARBON, **kw)
+    assert not clean.reached and clean.reachable_max < 60.0
+    fr = abatement_frontier(WEEK_PRICE, WEEK_CARBON, dt=1.0, n_points=6,
+                            solve_fn=_failing_on(4), **PARAMS)
+    for extra in (dict(solve_fn=_failing_on(4)), dict(frontier=fr)):
+        sol = solve_for_target(WEEK_PRICE, WEEK_CARBON, **kw, **extra)
+        assert not sol.reached
+        assert sol.reachable_max == pytest.approx(clean.reachable_max)
+        assert sol.n_failed == 1 and "no answer" in sol.note
+
+
+def _run_app(*failing):
+    """Run the real app on its sample week, with the given solves failing."""
+    import streamlit as st
+    from streamlit.testing.v1 import AppTest
+
+    st.cache_data.clear()
+    app = Path(__file__).parent / "app.py"
+    with mock.patch.object(dispatch_core, "solve_dispatch", _failing_on(*failing)):
+        at = AppTest.from_file(str(app), default_timeout=120).run()
+        for label in ("Load synthetic demo", "Run dispatch"):
+            next(b for b in at.button if b.label == label).click()
+            at.run()
+    st.cache_data.clear()
+    assert not at.exception, at.exception
+    return at
+
+
+def _texts(elements):
+    return " | ".join(e.value for e in elements)
+
+
+def test_app_without_failures_shows_no_warning():
+    at = _run_app()
+    assert "did not solve" not in _texts(at.warning) + _texts(at.error)
+    assert "C: CO2 only</th>" in _texts(at.markdown)
+
+
+def test_app_reports_failed_carbon_max():
+    at = _run_app(3)                                 # A, B, C are solves 1-3
+    assert "C: CO2 only did not solve" in _texts(at.warning)
+    assert "C: CO2 only</th>" not in _texts(at.markdown)
+
+
+def test_app_reports_skipped_curve_points():
+    # The curve reuses A from the cache, as does its $0/tonne point, so solves 4
+    # onward are its remaining points.
+    at = _run_app(5)
+    assert "1 of 10 curve points did not solve" in _texts(at.warning)
+
+
+def test_app_reports_failed_baseline():
+    assert "Solver failed" in _texts(_run_app(1).error)
 
 
 def _perf_smoke():
