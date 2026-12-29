@@ -1,4 +1,4 @@
-"""Streamlit UI for the perfect-foresight battery dispatch solver.
+"""Streamlit UI for the battery dispatch solver.
 
 Run:  pixi run streamlit run app.py
 
@@ -19,10 +19,12 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
+from dam_rt import cycle_cost_for_target, cycles_per_day, solve_dam_rt
 from dispatch_core import (
     MASS_PER_TONNE,
     SolveFailedError,
     abatement_frontier,
+    evaluate,
     evaluate_actual,
     infer_dt_hours,
     parse_timestamps,
@@ -33,6 +35,7 @@ from dispatch_core import (
     solve_for_target,
     split_emissions_by_interval,
 )
+from run_settings import read_run_file
 
 # WattTime brand palette (see BRAND.md).
 BG = "#ffffff"               # chart bg matches the white main page (sidebar is gray)
@@ -74,6 +77,7 @@ _SOLVE_LOCK = threading.Lock()
 # Scenario naming (see the "Model A / Model B" key under Results).
 A_BRIEF, B_BRIEF, CMAX_BRIEF, ACT_BRIEF = (
     "A: Price Optimized", "B: Price+CO2", "C: CO2 only", "Actual Dispatch")
+PF_BRIEF = "Price only, perfect foresight"
 A_SIG, B_SIG, C_SIG = "A: LMP", "B: LMP+CO2", "C: CO2 MOER"
 
 # Ways to specify how hard Model B leans on carbon. All resolve to the same $/tonne
@@ -81,6 +85,18 @@ A_SIG, B_SIG, C_SIG = "A: LMP", "B: LMP+CO2", "C: CO2 MOER"
 MODE_MARGINAL = "Marginal abatement cost ($/tonne)"
 MODE_AVERAGE = "Average abatement cost ($/tonne)"
 MODE_PCT = "Net revenue foregone (%)"
+
+# How Models A and B are dispatched. Model C is always perfect foresight.
+METHOD_PF = "Perfect foresight"
+METHOD_RULE = "Day-ahead plan + real-time dispatch"
+# Default cycle cost by method, $/MWh discharged. Each is a round number near the cost at
+# which that method cycles about as often as real CAISO and ERCOT batteries did in 2025-26.
+# Perfect foresight needs more, because it finds more spreads worth cycling for.
+DEFAULT_CYCLE_COST = {METHOD_PF: 15.0, METHOD_RULE: 10.0}
+CYCLE_BY_COST = "Cycle cost ($/MWh)"
+CYCLE_BY_TARGET = "Target cycles per day"
+CYCLE_BY_COLUMN = "Match the dispatch column"
+NO_DAM = "(none)"
 
 st.set_page_config(page_title="Battery Dispatch Solver", page_icon="🔋", layout="wide")
 
@@ -112,6 +128,14 @@ def cached_solve(signal, **kw):
             overlap_intervals=max(0, int(round(CHUNK_OVERLAP_DAYS * per_day))),
             **kw,
         )
+
+
+@st.cache_data(show_spinner=False, max_entries=48, ttl=1800)
+def cached_rule(signal, price, dam_price, timestamps, **kw):
+    """Cache one day-ahead plan + real-time dispatch run. See dam_rt.solve_dam_rt."""
+    with _SOLVE_LOCK:
+        return solve_dam_rt(signal, price=price, dam_price=dam_price,
+                            timestamps=timestamps, **kw)
 
 
 def safe_stem(name, fallback="input"):
@@ -148,16 +172,19 @@ def guess_timestamp_col(cols):
 
 st.title("🔋 Battery Dispatch Solver")
 st.caption(
-    "Perfect-foresight, price-taking battery. Compares a price-only baseline "
+    "Price-taking battery. Compares a price-only baseline "
     "against a carbon-aware co-optimized dispatch. Open-source lightweight "
     "alternative to more complex dispatch solvers for the single-service "
     "(energy-arbitrage) case."
 )
 with st.expander("About this MVP — assumptions"):
     st.markdown(
-        "- **Perfect foresight.** The optimizer sees the entire uploaded signal and "
-        "dispatches optimally against it, so every result is an **upper bound** (ceiling) "
-        "on what a real controller with imperfect forecasts would capture.\n"
+        "- **Perfect foresight (default).** The optimizer sees the entire uploaded signal "
+        "and dispatches optimally against it, so every result is an **upper bound** "
+        "(ceiling) on what a real controller with imperfect forecasts would capture.\n"
+        "- **Day-ahead plan + real-time dispatch (optional).** Day-ahead prices set what "
+        "stored energy is worth; the battery then acts on each real-time price as it "
+        "arrives, without seeing later ones. Needs both price columns.\n"
         "- **Intended inputs:** historical actuals — real-time LMP for price, historical "
         "CO2 MOER (or a pre-combined MOER+MBER) for carbon. The tool is signal-agnostic, "
         "so any $/MWh price and any mass/MWh carbon column will work.\n"
@@ -175,9 +202,16 @@ with col_b:
     use_demo = st.button("Load synthetic demo", width="stretch")
 
 df = None
+file_settings = {}      # optional "# key: value" lines at the top of the file
 source_name = "input"
 if uploaded is not None:
-    df = pd.read_csv(uploaded)
+    df, file_settings, _problems = read_run_file(uploaded.getvalue())
+    if file_settings:
+        st.info("Settings read from the file (change any of them in the sidebar): "
+                + ", ".join(f"{k} = {v}" for k, v in file_settings.items()))
+    if _problems:
+        st.warning("These settings in the file could not be used, so the defaults apply: "
+                   + ", ".join(_problems))
     source_name = safe_stem(uploaded.name)
 elif use_demo or st.session_state.get("_demo_loaded"):
     df = load_sample()
@@ -196,29 +230,60 @@ solver_gap = MIP_GAP_SHORT if len(df) <= SHORT_HORIZON_INTERVALS else MIP_GAP
 
 cols = list(df.columns)
 ts_guess = guess_timestamp_col(cols)
+_absent = [f"{k} = {file_settings.pop(k)}"
+           for k in ("price_column", "day_ahead_price_column", "carbon_column")
+           if k in file_settings and file_settings[k] not in cols]
+if _absent:
+    st.warning("The file names columns it does not contain: " + ", ".join(_absent))
+
+
+def pick_col(setting, *keywords):
+    """Index of the column named in the file's settings, else the best guess."""
+    return cols.index(file_settings[setting]) if setting in file_settings else guess_col(cols, *keywords)
+
+
 c1, c2, c3 = st.columns(3)
 with c1:
     ts_choice = st.selectbox("Timestamp column", ["(none / set interval manually)"] + cols,
                              index=0 if ts_guess is None else ts_guess + 1)
 with c2:
     price_col = st.selectbox(
-        "Price column ($/MWh)", cols, index=guess_col(cols, "lmp", "price"),
+        "Price column ($/MWh)", cols, index=pick_col("price_column", "rtm", "lmp", "price"),
         help="Day-ahead and real-time are both valid dispatch signals — pick the one "
              "matching the strategy you're modeling. A day-ahead column clears hourly, "
              "so at sub-hourly resolution it steps rather than varies.")
 with c3:
-    carbon_col = st.selectbox("Carbon column", cols, index=guess_col(cols, "moer", "carbon", "co2"))
+    carbon_col = st.selectbox("Carbon column", cols, index=pick_col("carbon_column", "moer", "carbon", "co2"))
+
+dam_options = [NO_DAM] + [c for c in cols if c != price_col]
+dam_col = st.selectbox(
+    "Day-ahead price column ($/MWh, optional)", dam_options,
+    index=dam_options.index(file_settings["day_ahead_price_column"])
+    if file_settings.get("day_ahead_price_column") in dam_options
+    else next((i for i, c in enumerate(dam_options)
+                if i and any(k in str(c).lower() for k in ("dam", "day_ahead", "day-ahead"))), 0),
+    help="Only used by the day-ahead plan + real-time dispatch method. The price column "
+         "above must then be real-time; all revenue is settled on it.")
 
 actual_col = st.selectbox(
-    "Actual dispatch column — net MW, + = discharge (optional)",
+    "Actual or proxy dispatch column — net MW, + = discharge (optional)",
     ["(none)"] + cols,
     index=next((i + 1 for i, c in enumerate(cols)
                 if any(k in c.lower() for k in ("dispatch", "actual", "metered"))), 0),
     help="A metered/real net-dispatch series. Adds real revenue/CO2 to the comparison "
          "table and a real pattern to the carpet plots.",
 )
+proxy_mwh = None
+if actual_col != "(none)" and st.checkbox(
+        "This dispatch is from a different battery (proxy)", value=False,
+        help="For a project that is not operating yet. The proxy's MW are scaled by energy "
+             "capacity, which keeps its cycles per day. It should be in the same market."):
+    proxy_mwh = st.number_input("Proxy battery's usable energy (MWh)", value=400.0,
+                                min_value=0.01)
+    ACT_BRIEF = "Proxy Dispatch (scaled)"
 
 # Interval length
+is_utc = False
 irregular_concern = False  # only the "likely missing data" case feeds the data-quality note
 if ts_choice != "(none / set interval manually)":
     ts, is_utc = parse_timestamps(df[ts_choice])
@@ -250,6 +315,8 @@ price_raw = pd.to_numeric(df[price_col], errors="coerce").to_numpy(dtype=float)
 carbon_raw = pd.to_numeric(df[carbon_col], errors="coerce").to_numpy(dtype=float)
 n_bad_p = int(np.sum(~np.isfinite(price_raw)))
 n_bad_c = int(np.sum(~np.isfinite(carbon_raw)))
+dam_raw = (None if dam_col == NO_DAM
+           else pd.to_numeric(df[dam_col], errors="coerce").to_numpy(dtype=float))
 
 if n_bad_p or n_bad_c:
     st.warning(f"Missing/non-numeric values found: **{n_bad_p}** in '{price_col}', "
@@ -279,34 +346,103 @@ if actual_col != "(none)":
 # --------------------------------------------------------------------------- #
 # Parameters (sidebar)
 # --------------------------------------------------------------------------- #
+has_ts = ts_choice != "(none / set interval manually)"
+# Why the day-ahead method cannot run on this file, or None if it can.
+rule_blocker = (
+    "choose a day-ahead price column" if dam_raw is None
+    else f"'{dam_col}' has {int(np.sum(~np.isfinite(dam_raw))):,} missing value(s)"
+    if not np.isfinite(dam_raw).all()
+    else "choose a timestamp column" if not has_ts
+    else "timestamps must be local time, not UTC" if is_utc
+    else "intervals must be one hour or shorter" if dt_hours > 1
+    else None)
+st.sidebar.header("Dispatch method")
+method = st.sidebar.radio(
+    "Dispatch Models A and B with", [METHOD_PF, METHOD_RULE],
+    index=int(file_settings.get("dispatch_method") == "dam_rt" and rule_blocker is None),
+    disabled=rule_blocker is not None, label_visibility="collapsed",
+    help="Perfect foresight knows every future price: the most any battery could earn. "
+         "Day-ahead plan + real-time dispatch only knows published day-ahead prices and "
+         "the current real-time price and CO2 signal, so it is closer to real operation.")
+if rule_blocker is not None:
+    method = METHOD_PF
+    st.sidebar.caption(f"To use **{METHOD_RULE}**: {rule_blocker}.")
+use_rule = method == METHOD_RULE
+if use_rule:
+    st.sidebar.caption("Model C (CO2 only) stays perfect foresight, as the best possible "
+                       "CO2 outcome.")
+
 st.sidebar.header("Battery")
-asymmetric = st.sidebar.checkbox("Different charge vs discharge power", value=False)
+_chg = file_settings.get("power_mw", 100.0)
+_dis = file_settings.get("power_discharge_mw", _chg)
+_mwh = file_settings.get("energy_mwh", 400.0)
+asymmetric = st.sidebar.checkbox("Different charge vs discharge power", value=_dis != _chg)
 if asymmetric:
-    power_mw = st.sidebar.number_input("Max charge power (MW)", value=100.0, min_value=0.01)
-    power_discharge_mw = st.sidebar.number_input("Max discharge power (MW)", value=100.0, min_value=0.01)
+    power_mw = st.sidebar.number_input("Max charge power (MW)", value=_chg, min_value=0.01)
+    power_discharge_mw = st.sidebar.number_input("Max discharge power (MW)", value=_dis, min_value=0.01)
 else:
-    power_mw = st.sidebar.number_input("Power (MW)", value=100.0, min_value=0.01)
+    power_mw = st.sidebar.number_input("Power (MW)", value=_chg, min_value=0.01)
     power_discharge_mw = None
-energy_mwh = st.sidebar.number_input("Usable energy (MWh)", value=400.0, min_value=0.01)
-rte_pct = st.sidebar.slider("Round-trip efficiency (%)", 50, 100, 85)
+energy_mwh = st.sidebar.number_input("Usable energy (MWh)", value=_mwh, min_value=0.01)
+rte_pct = st.sidebar.slider("Round-trip efficiency (%)", 50.0, 100.0,
+                            round(100 * file_settings.get("rte", 0.85), 1), step=0.5, format="%g")
 soc_init_pct = st.sidebar.slider(
-    "Initial SOC (% of energy)", 0, 100, 50,
+    "Initial SOC (% of energy)", 0.0, 100.0,
+    round(100 * file_settings["soc_init_mwh"] / _mwh, 1) if "soc_init_mwh" in file_settings else 50.0,
+    step=1.0, format="%g",
     help="Where the battery starts. Keep 'Force final SOC = initial SOC' on when "
          "this is above zero, or the run books revenue for the starting charge "
          "without ever having paid for it.")
-soc_min_pct = st.sidebar.slider("Minimum SOC (% of energy)", 0, 100, 0)
+soc_min_pct = st.sidebar.slider("Minimum SOC (% of energy)", 0.0, 100.0,
+                                round(100 * file_settings.get("soc_min_mwh", 0.0) / _mwh, 1),
+                                step=1.0, format="%g")
 terminal_soc = st.sidebar.checkbox(
-    "Force final SOC = initial SOC", value=True,
+    "Force final SOC = initial SOC", value=file_settings.get("terminal_soc_locked", True),
     help="Prevents value inflation from draining the battery over the horizon. "
          "Measured on a year of CAISO data starting half full, turning this off "
          "overstates revenue by about 0.12% -- the starting charge gets sold and "
          "never bought. Starting empty there is nothing to inflate and it makes "
          "no difference.")
-cycle_cost = st.sidebar.number_input("Cycle cost ($/MWh discharged)", value=1.0, min_value=0.0, step=1.0,
-                                     help="Throughput/degradation penalty. 0 = off (may over-cycle).")
+cycle_target = None
+cycle_mode = CYCLE_BY_COST
+if use_rule:
+    cycle_mode = st.sidebar.radio(
+        "Set cycling by",
+        [CYCLE_BY_COST, CYCLE_BY_TARGET] + ([CYCLE_BY_COLUMN] if actual_net is not None else []),
+        index=int("cycle_target_per_day" in file_settings),
+        help="A target is met by finding the cycle cost at which Model A cycles that often. "
+             "That cost also stands in for ancillary services, outages and forecast error, "
+             "so do not read it as battery wear.")
+if cycle_mode == CYCLE_BY_COST:
+    # A cost in the file belongs to the file's method, so the other method keeps its default.
+    _file_method = file_settings.get("dispatch_method")
+    _cost = DEFAULT_CYCLE_COST[method]
+    if _file_method is None or (_file_method == "dam_rt") == use_rule:
+        _cost = file_settings.get("cycle_cost_per_mwh", _cost)
+    cycle_cost = st.sidebar.number_input(
+        "Cycle cost ($/MWh discharged)", value=_cost, min_value=0.0,
+        step=1.0, key=f"cycle_cost_{method}_{source_name}_{_cost:g}",   # one field per method and file
+        help="Throughput penalty. 0 = off (may over-cycle). The default makes the battery "
+             "cycle about as often as real ones, so it covers more than wear."
+             + ("" if use_rule else
+                " Under perfect foresight a higher cost keeps only the best cycles, which "
+                "can overstate the CO2 avoided by timing."))
+elif cycle_mode == CYCLE_BY_TARGET:
+    cycle_target = st.sidebar.number_input(
+        "Target cycles per day (Model A)", value=file_settings.get("cycle_target_per_day", 0.75), min_value=0.05, max_value=5.0, step=0.05,
+        help="Full cycles per day, averaged over the whole file. The 0.75 default is near "
+             "the average of ERCOT batteries in January to October 2026 (NP3-965-ER).")
+else:
+    cycle_target = cycles_per_day(np.maximum(actual_net, 0.0), dt_hours,
+                                  proxy_mwh or energy_mwh)
+    st.sidebar.caption(f"'{actual_col}' averages **{cycle_target:.2f}** cycles per day.")
+if proxy_mwh is not None:
+    actual_net = actual_net * energy_mwh / proxy_mwh
 
 st.sidebar.header("Carbon")
-carbon_units = st.sidebar.selectbox("Carbon signal units", list(MASS_PER_TONNE.keys()), index=0)
+carbon_units = st.sidebar.selectbox("Carbon signal units", list(MASS_PER_TONNE.keys()),
+                                    index=list(MASS_PER_TONNE).index(
+                                        file_settings.get("carbon_units", "lbs/MWh")))
 target_mode = st.sidebar.radio(
     "Set carbon aggressiveness by",
     [MODE_MARGINAL, MODE_AVERAGE, MODE_PCT],
@@ -316,7 +452,7 @@ target_mode = st.sidebar.radio(
 )
 if target_mode == MODE_MARGINAL:
     carbon_price = st.sidebar.number_input(
-        "Marginal abatement cost ($/tonne CO2)", value=50.0, min_value=0.0, step=5.0,
+        "Marginal abatement cost ($/tonne CO2)", value=file_settings.get("carbon_price_per_tonne", 50.0), min_value=0.0, step=5.0,
         help="What you are willing to pay for the most expensive tonne. Every tonne "
              "cheaper than this is abated too, so the average cost comes out lower.")
     target_value_in, target_kind = None, None
@@ -368,12 +504,41 @@ if not st.session_state.get("has_run"):
 # different n share only their endpoints, so the cache cannot bridge them.
 frontier = None
 target_sol = None
+battery_kw = dict(
+    power_mw=power_mw, power_discharge_mw=power_discharge_mw, energy_mwh=energy_mwh,
+    rte=rte_pct / 100.0, soc_init=soc_init, soc_min=soc_min, terminal_soc=terminal_soc,
+)
+
+
+def solve_ab(signal, **kw):
+    """Solve Models A and B with the chosen dispatch method."""
+    if not use_rule:
+        return cached_solve(signal, **kw)
+    return cached_rule(signal, price, dam_raw, ts, dt=kw["dt"], cycle_cost=kw["cycle_cost"],
+                       **battery_kw)
+
+
+if cycle_target is not None:
+    if cycle_target <= 0:
+        st.error(f"'{actual_col}' never discharges, so there is no cycling to match.")
+        st.stop()
+    with st.spinner("Finding the cycle cost for your target…"):
+        cycle_cost, _cyc, _hit = cycle_cost_for_target(
+            lambda cost: solve_ab(price, dt=dt_hours, cycle_cost=cost), cycle_target,
+            dt=dt_hours, energy_mwh=energy_mwh)
+    if _hit:
+        st.success(f"Model A averages **{_cyc:.2f} cycles per day** at an effective cycle cost "
+                   f"of **\\${cycle_cost:,.2f}/MWh** (target {cycle_target:.2f}).")
+    else:
+        st.warning(f"**Could not reach {cycle_target:.2f} cycles per day.** The closest is "
+                   f"{_cyc:.2f}, at a cycle cost of \\${cycle_cost:,.2f}/MWh.")
+
 sweep_kw = dict(
     power_mw=power_mw, power_discharge_mw=power_discharge_mw,
     energy_mwh=energy_mwh, rte=rte_pct / 100.0, carbon_units=carbon_units,
     soc_init=soc_init, soc_min=soc_min, cycle_cost=cycle_cost,
     terminal_soc=terminal_soc, mip_gap=solver_gap, time_limit=SOLVE_TIME_LIMIT,
-    solve_fn=cached_solve,
+    solve_fn=solve_ab,
 )
 if target_kind is not None:
     # With the curve switched off the sweep is still required, just coarser: it only
@@ -430,7 +595,8 @@ comp = run_comparison(
     energy_mwh=energy_mwh, rte=rte_pct / 100.0,
     carbon_price_per_tonne=carbon_price, carbon_units=carbon_units,
     soc_init=soc_init, soc_min=soc_min, cycle_cost=cycle_cost, terminal_soc=terminal_soc,
-    mip_gap=solver_gap, time_limit=SOLVE_TIME_LIMIT, solve_fn=cached_solve,
+    mip_gap=solver_gap, time_limit=SOLVE_TIME_LIMIT, solve_fn=solve_ab,
+    carbon_max_solve_fn=cached_solve,
     _progress=lambda f, m: _run_prog.progress(min(f, 1.0), text=m),
 )
 _run_prog.empty()
@@ -439,6 +605,18 @@ if not (comp.baseline.success and comp.carbon_aware.success):
     st.error(f"Solver failed. Baseline: {comp.baseline.status}. "
              f"Carbon-aware: {comp.carbon_aware.status}.")
     st.stop()
+# In the day-ahead method, perfect foresight is the ceiling Model A is measured against.
+pf_metrics = None
+if use_rule:
+    with st.spinner("Solving the perfect-foresight ceiling…"):
+        _pf = cached_solve(price, dt=dt_hours, cycle_cost=cycle_cost, guard_simultaneous=True,
+                           mip_gap=solver_gap, time_limit=SOLVE_TIME_LIMIT, **battery_kw)
+    if _pf.success:
+        pf_metrics = evaluate(_pf, price, comp.carbon_tonnes_per_mwh, dt_hours, energy_mwh,
+                              cycle_cost)
+    else:
+        st.warning("The perfect-foresight ceiling did not solve, so it is left out and '% of "
+                   f"max net revenue capture' is relative to Model A. Solver message: {_pf.status}.")
 # Model C is only a reference, so A and B are still worth showing without it.
 c_solved = comp.carbon_max.success
 if not c_solved:
@@ -454,8 +632,16 @@ st.caption(
     "**Model A (Baseline):** revenue-optimized on the LMP signal  ·  "
     "**Model B (Intervention):** carbon-aware, optimized on LMP + CO2  ·  "
     "**Model C (CO2 only):** optimal carbon outcome, for reference  ·  "
-    "**Actual Dispatch:** metered series (if provided)"
+    f"**{ACT_BRIEF}:** "
+    + ("another battery's dispatch, scaled to this one's energy" if proxy_mwh is not None
+       else "metered series (if provided)")
 )
+if use_rule:
+    st.caption(
+        f"Models A and B use **{METHOD_RULE.lower()}**: they plan on '{dam_col}' and act on "
+        "each real-time price as it arrives. Model B also acts on the current CO2 signal and "
+        "plans on its average for that hour over the previous 7 days. Model C and the "
+        "price-only ceiling use perfect foresight.")
 # --------------------------------------------------------------------------- #
 # Comparison table (scenarios as columns, metrics as rows)
 # --------------------------------------------------------------------------- #
@@ -464,7 +650,7 @@ LOSS_ROW = "Induced by round-trip losses (tonnes CO2)"
 TIMING_ROW = "Charge/discharge timing, negative = avoided (tonnes CO2)"
 LOST_MWH_ROW = "Round-trip losses (MWh)"
 NETREV_ROW = "Net revenue after cycle cost (&#36;)"
-REVCAP_ROW = "% of max net revenue capture"   # denominator = Model A (revenue-optimal)
+REVCAP_ROW = "% of max net revenue capture"   # denominator = max_rev (revenue-optimal)
 CO2CAP_ROW = "% of max CO2 capture"       # denominator = Model C (carbon-optimal)
 # (metric label, attribute, format) -- format gives 0 dp except cycles at 1 dp.
 # &#36; = literal "$" (avoids Streamlit rendering $...$ as LaTeX inside the table HTML).
@@ -476,13 +662,16 @@ metric_specs = [
     ("Simultaneous charge+discharge intervals", "simultaneous_intervals", "{:,.0f}"),
 ]
 scenarios = [(A_BRIEF, bm), (B_BRIEF, cm)] + ([(CMAX_BRIEF, cmx)] if c_solved else [])
+if pf_metrics is not None:
+    scenarios.append((PF_BRIEF, pf_metrics))
 if actual_net is not None:
     am = evaluate_actual(actual_net, price, carbon, dt_hours, energy_mwh, carbon_units,
                          cycle_cost=cycle_cost)
     scenarios.append((ACT_BRIEF, am))
 
 max_av = comp.max_avoided_tonnes            # Model C avoids the most CO2
-max_rev = comp.baseline_metrics.net_revenue  # Model A earns the most, net of cycle cost
+# Most a price-only battery can earn, net of cycle cost: Model A itself under perfect foresight.
+max_rev = (pf_metrics or bm).net_revenue
 
 
 def _co2_cap(m):
@@ -558,7 +747,7 @@ st.markdown(
     "<div style='background-color:#d1e49f; border:1px solid #83c341; border-radius:8px; "
     "padding:14px 18px; margin:10px 0;'>"
     "<div style='font-weight:700; margin-bottom:10px;'>Model B (Price+CO2) vs Model A "
-    "(Price-optimized) — modeled, perfect foresight</div>"
+    f"(Price-optimized) — modeled, {method[0].lower() + method[1:]}</div>"
     "<div style='display:flex; gap:28px; flex-wrap:wrap;'>"
     + _stat("Marginal abatement cost", marg_str,
             "What the optimizer pays for the last and most expensive tonne abated.")
@@ -778,8 +967,6 @@ g2.metric("Alignment in used hours", "n/a" if np.isnan(align["spearman_active"])
           else f"{align['spearman_active']:+.2f}",
           help="Spearman restricted to the intervals the battery actually charges/discharges "
                "-- the alignment it experiences. Tails matter more than the whole distribution.")
-
-has_ts = ts_choice != "(none / set interval manually)"
 
 # MOER bifurcates (~0 during renewable curtailment vs high on fossil margin), so a raw
 # scatter just shows horizontal bands. These three views instead show whether
@@ -1004,9 +1191,13 @@ meta = [
     ("generated_utc", pd.Timestamp.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")),
     ("source_file", source_name),
     ("price_column", price_col),
+    ("dispatch_method", method),
+    ("day_ahead_price_column", dam_col if use_rule else "(not used)"),
     ("carbon_column", carbon_col),
     ("carbon_units", carbon_units),
     ("actual_dispatch_column", actual_col if actual_net is not None else "(none)"),
+    ("dispatch_column_is_proxy", proxy_mwh is not None),
+    ("proxy_energy_mwh", "n/a" if proxy_mwh is None else f"{proxy_mwh:g}"),
     ("intervals", len(comp.price)),
     ("interval_hours", f"{dt_hours:.8g}"),
     ("input_mode", target_mode),
@@ -1020,6 +1211,7 @@ meta = [
     ("soc_init_mwh", f"{soc_init:g}"),
     ("soc_min_mwh", f"{soc_min:g}"),
     ("cycle_cost_per_mwh", f"{cycle_cost:g}"),
+    ("cycle_target_per_day", "n/a" if cycle_target is None else f"{cycle_target:.4f}"),
     ("terminal_soc_locked", terminal_soc),
     ("chunking", f"{CHUNK_DAYS}d chunks, {CHUNK_OVERLAP_DAYS}d overlap"
                  if _chunked else "none (solved whole)"),
@@ -1031,6 +1223,10 @@ meta = [
     ("result_average_abatement_cost_per_tonne",
      "n/a" if np.isnan(comp.abatement_cost_per_tonne)
      else f"{comp.abatement_cost_per_tonne:.4f}"),
+    ("result_baseline_cycles_per_day",
+     f"{cycles_per_day(comp.baseline.discharge_mw, dt_hours, energy_mwh):.4f}"),
+    ("result_perfect_foresight_net_revenue",
+     "n/a" if pf_metrics is None else f"{pf_metrics.net_revenue:.2f}"),
     ("result_tonnes_abated", f"{comp.tonnes_abated:.4f}"),
     ("result_net_revenue_foregone", f"{comp.revenue_foregone:.2f}"),
 ]

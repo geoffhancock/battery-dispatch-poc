@@ -15,5 +15,5 @@ streamlit = ">=1.30"
 pytest = ">=7.0"
 
 [tasks]
-test = "pytest test_solver.py"
+test = "pytest test_solver.py test_dam_rt.py test_run_settings.py"
 app = "streamlit run app.py"
